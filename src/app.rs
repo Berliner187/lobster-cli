@@ -3,6 +3,7 @@
 
 use crate::config::{Config, Kind, Service};
 use crate::fmt;
+use crate::health::Health;
 use crate::form::{Field, Form, FormEvent};
 use crate::logo;
 use crate::django::Report;
@@ -63,7 +64,17 @@ struct Note {
 struct RowState {
     snap: Option<Snapshot>,
     busy: Option<&'static str>,
+    /// Последний результат проверки живости (если у сервиса есть `check`).
+    health: Option<Health>,
+    /// Подряд неудачных проверок: «NO REPLY» показываем со второй, чтобы одна
+    /// случайная задержка ответа не мигала красным.
+    fails: u8,
+    /// До этого момента (с) после рестарта неудачи не считаются: сервису нужно время.
+    grace_until: f32,
 }
+
+const HEALTH_GRACE_SECS: f32 = 20.0;
+const HEALTH_FAILS_TO_SHOW: u8 = 2;
 
 enum Confirm {
     Act { action: Action, names: Vec<String> },
@@ -299,6 +310,7 @@ pub struct App {
     warn: Option<WarnView>,
     /// Рестарт, который ждёт результата проверки миграций.
     checking: Option<(Action, Vec<String>)>,
+    health_inflight: bool,
 }
 
 impl App {
@@ -338,6 +350,7 @@ impl App {
             output: None,
             warn: None,
             checking: None,
+            health_inflight: false,
         };
         let _ = app.worker.tx.send(Job::WhoAmI);
         app.refresh();
@@ -396,6 +409,47 @@ impl App {
         if self.worker.tx.send(Job::Refresh(pairs)).is_ok() {
             self.refresh_inflight = true;
         }
+        self.refresh_health();
+    }
+
+    /// Проверка живости только у тех, кто сейчас работает и не занят рестартом.
+    fn refresh_health(&mut self) {
+        if self.health_inflight {
+            return;
+        }
+        let jobs: Vec<_> = self
+            .cfg
+            .services
+            .iter()
+            .filter_map(|s| {
+                let check = s.check_spec()?;
+                let rs = self.states.get(&s.name)?;
+                let running = rs.snap.as_ref().is_some_and(|sn| sn.status.is_running());
+                (running && rs.busy.is_none()).then(|| (s.name.clone(), s.unit_name().to_string(), check, s.log_file.clone()))
+            })
+            .collect();
+        if !jobs.is_empty() && self.worker.tx.send(Job::Health(jobs)).is_ok() {
+            self.health_inflight = true;
+        }
+    }
+
+    fn on_health(&mut self, list: Vec<(String, Health)>) {
+        self.health_inflight = false;
+        let now = self.now;
+        for (name, h) in list {
+            let Some(rs) = self.states.get_mut(&name) else { continue };
+            match h {
+                Health::Ok(_) => {
+                    rs.fails = 0;
+                    rs.health = Some(h);
+                }
+                Health::Fail(_) if now < rs.grace_until => {} // только что перезапущен
+                Health::Fail(_) => {
+                    rs.fails = rs.fails.saturating_add(1);
+                    rs.health = Some(h);
+                }
+            }
+        }
     }
 
     fn poll_worker(&mut self) {
@@ -407,7 +461,12 @@ impl App {
                         Ok(list) => {
                             for (name, snap) in list {
                                 if self.cfg.services.iter().any(|s| s.name == name) {
-                                    self.states.entry(name).or_default().snap = Some(snap);
+                                    let rs = self.states.entry(name).or_default();
+                                    if !snap.status.is_running() {
+                                        rs.health = None;
+                                        rs.fails = 0;
+                                    }
+                                    rs.snap = Some(snap);
                                 }
                             }
                         }
@@ -417,6 +476,9 @@ impl App {
                 Msg::ActDone { name, action, result } => {
                     if let Some(rs) = self.states.get_mut(&name) {
                         rs.busy = None;
+                        rs.health = None;
+                        rs.fails = 0;
+                        rs.grace_until = self.now + HEALTH_GRACE_SECS;
                     }
                     match result {
                         Ok(st) => {
@@ -462,6 +524,7 @@ impl App {
                 }
                 Msg::Created { svc, written, result } => self.on_created(svc, written, result),
                 Msg::PreCheck(bad) => self.on_precheck(bad),
+                Msg::Health(list) => self.on_health(list),
                 Msg::Actions { name, result } => {
                     if let Some(v) = self.actions.as_mut().filter(|v| v.name == name) {
                         match result {
@@ -1019,6 +1082,7 @@ impl App {
             Field::with("Group:", &group),
             Field::choice("Kind:", &Kind::LABELS),
             Field::new("Log file (optional):"),
+            Field::new("Health check (optional):"),
         ]);
         self.go(Screen::Add);
     }
@@ -1054,6 +1118,11 @@ impl App {
             return self.say(Tone::Err, e);
         }
         let opt = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+        let check = opt(self.form.value(5));
+        if let Some(Err(e)) = check.as_deref().map(crate::health::parse) {
+            self.form.focus = 5;
+            return self.say(Tone::Err, e);
+        }
         let group = opt(self.form.value(2)).unwrap_or_else(|| "default".to_string());
         let svc = Service {
             name: name.clone(),
@@ -1062,6 +1131,7 @@ impl App {
             kind: Kind::from_label(self.form.value(3)),
             log_file: opt(self.form.value(4)),
             actions: vec![],
+            check,
         };
         if let Err(e) = self.push_service(svc) {
             return self.say(Tone::Err, e);
@@ -1110,6 +1180,7 @@ impl App {
             Field::with("Group:", &svc.group),
             kind,
             Field::with("Log file (optional):", svc.log_file.as_deref().unwrap_or("")),
+            Field::with("Health check (optional):", svc.check.as_deref().unwrap_or("")),
         ]);
         self.edit_target = Some(svc.name);
         self.go(Screen::Edit);
@@ -1136,6 +1207,11 @@ impl App {
             return self.say(Tone::Err, e);
         }
         let opt = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+        let check = opt(self.form.value(4));
+        if let Some(Err(e)) = check.as_deref().map(crate::health::parse) {
+            self.form.focus = 4;
+            return self.say(Tone::Err, e);
+        }
         let backup = self.cfg.services.clone();
         {
             let svc = &mut self.cfg.services[pos];
@@ -1147,6 +1223,13 @@ impl App {
             svc.group = opt(self.form.value(1)).unwrap_or_else(|| "default".to_string());
             svc.kind = Kind::from_label(self.form.value(2));
             svc.log_file = opt(self.form.value(3));
+            if svc.check != check {
+                svc.check = check;
+            }
+        }
+        if let Some(rs) = self.states.get_mut(&old) {
+            rs.health = None; // другая проверка: старый результат не годится
+            rs.fails = 0;
         }
         self.cfg.regroup();
         if let Err(e) = self.cfg.save(&self.cfg_path) {
@@ -1234,6 +1317,7 @@ impl App {
             kind: Kind::from_label(self.form.value(4)),
             log_file: None,
             actions: vec![],
+            check: None,
         };
         self.plan = Some(NewPlan { path: spec.unit_path(), svc, unit, text });
         self.go(Screen::Preview);
@@ -1377,6 +1461,9 @@ impl App {
             return ("NO UNIT".into(), self.th.err());
         }
         if st.is_running() {
+            if self.unresponsive(rs) {
+                return ("NO REPLY".into(), self.th.err());
+            }
             return ("RUNNING".into(), self.th.ok());
         }
         match st.active.as_str() {
@@ -1386,6 +1473,10 @@ impl App {
             "deactivating" => ("STOPPING".into(), self.th.a2()),
             other => (other.to_uppercase(), self.th.a2()),
         }
+    }
+
+    fn unresponsive(&self, rs: &RowState) -> bool {
+        matches!(rs.health, Some(Health::Fail(_))) && rs.fails >= HEALTH_FAILS_TO_SHOW
     }
 
     fn snap(&self, name: &str) -> Option<&Snapshot> {
@@ -1467,6 +1558,7 @@ impl App {
         }
 
         let running = svcs.iter().filter(|s| self.snap(&s.name).is_some_and(|sn| sn.status.is_running())).count();
+        let hung = svcs.iter().filter(|s| self.states.get(&s.name).is_some_and(|r| self.unresponsive(r))).count();
         let scope = match (self.scope_group, svcs.get(self.sel)) {
             (true, Some(s)) => {
                 let n = svcs.iter().filter(|x| x.group == s.group).count();
@@ -1475,7 +1567,8 @@ impl App {
             _ => "service".to_string(),
         };
         let py = body.y + main_h;
-        let mut info = format!(" [ - SELECT SERVICE BY NUMBER - ]   {running} of {} running   scope: {scope}", svcs.len());
+        let hung_note = if hung > 0 { format!("   {hung} not responding") } else { String::new() };
+        let mut info = format!(" [ - SELECT SERVICE BY NUMBER - ]   {running} of {} running{hung_note}   scope: {scope}", svcs.len());
         let with_target = format!("{info}   target: {}", self.host_label);
         if with_target.chars().count() < area.width as usize {
             info = with_target; // цель показываем, только если помещается
@@ -1651,6 +1744,18 @@ impl App {
             self.th.a4(),
         ));
         lines.push(self.kv("Auto-restarts:", st.map_or_else(dash, |s| s.restarts.to_string()), self.th.a4()));
+        let rs = self.states.get(&svc.name);
+        let (htext, hstyle) = match (&svc.check, rs.and_then(|r| r.health.as_ref())) {
+            (None, _) => ("-   (no check configured: add `check` in the config or press E)".to_string(), self.th.a3()),
+            (Some(c), None) => (format!("pending   ({c})"), self.th.a3()),
+            (Some(c), Some(Health::Ok(m))) => (format!("OK   {m}   ({c})"), self.th.ok()),
+            (Some(c), Some(Health::Fail(m))) => {
+                let n = rs.map_or(0, |r| r.fails);
+                let tag = if n >= HEALTH_FAILS_TO_SHOW { "NO REPLY" } else { "failing" };
+                (format!("{tag}   {m}   ({c}; failed {n} time(s) in a row)"), self.th.err())
+            }
+        };
+        lines.push(self.kv("Health:", htext, hstyle));
         match (&d.data, &d.error) {
             (Some(x), _) => {
                 lines.push(self.kv("Run as:", if x.user.is_empty() { "root".into() } else { x.user.clone() }, self.th.a2()));
@@ -1834,6 +1939,10 @@ impl App {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(" Register a systemd unit that already exists under a short name.", self.th.a2())));
         lines.push(Line::from(Span::styled(" Name is what you type in commands. Group lets you act on several services at once.", self.th.a3())));
+        lines.push(Line::from(Span::styled(
+            " Health check: http://127.0.0.1:8000/   unix:/path/app.sock   tcp://127.0.0.1:8010   log:10m",
+            self.th.a3(),
+        )));
         lines.push(Line::from(""));
         lines.extend(self.form.lines(&self.th, self.blink()));
         lines.push(Line::from(""));
@@ -1849,6 +1958,10 @@ impl App {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(" Rename a service or move it to another group.", self.th.a2())));
         lines.push(Line::from(Span::styled(" The systemd unit is not changed: only the name and group shown here.", self.th.a3())));
+        lines.push(Line::from(Span::styled(
+            " Health check: http://127.0.0.1:8000/   unix:/path/app.sock   tcp://127.0.0.1:8010   log:10m",
+            self.th.a3(),
+        )));
         lines.push(Line::from(""));
         lines.extend(self.form.lines(&self.th, self.blink()));
         lines.push(Line::from(""));

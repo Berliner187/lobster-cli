@@ -2,6 +2,7 @@
 
 use crate::config::{ActionCfg, Service};
 use crate::django::Report;
+use crate::health::{Check, Health};
 use crate::systemd::{Action, ActionItem, Detail, RunResult, Snapshot, Status, Systemd};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -17,6 +18,8 @@ pub enum Job {
     /// Меню действий сервиса.
     Actions { name: String, unit: String, custom: Vec<ActionCfg> },
     RunAction { item: ActionItem },
+    /// Проверки живости: (имя, юнит, проверка, файл лога). Идут параллельно.
+    Health(Vec<(String, String, Check, Option<String>)>),
     Logs { name: String, unit: String, lines: usize, file: Option<String> },
     Detail { name: String, unit: String, file: Option<String> },
     WhoAmI,
@@ -33,6 +36,7 @@ pub enum Msg {
     PreCheck(Vec<(String, Report)>),
     Actions { name: String, result: Result<Vec<ActionItem>, String> },
     ActionDone { title: String, result: RunResult },
+    Health(Vec<(String, Health)>),
     User(Result<String, String>),
     Created { svc: Service, written: bool, result: Result<Status, String> },
 }
@@ -73,6 +77,22 @@ impl Worker {
                             let title = item.title.clone();
                             let result = sd.run_item(&item);
                             let _ = tx.send(Msg::ActionDone { title, result });
+                        });
+                    }
+                    Job::Health(items) => {
+                        let (sd, tx) = (Arc::clone(&sd), msg_tx.clone());
+                        thread::spawn(move || {
+                            let out: Vec<(String, Health)> = thread::scope(|sc| {
+                                let hs: Vec<_> = items
+                                    .iter()
+                                    .map(|(name, unit, check, file)| {
+                                        let sd = &sd;
+                                        sc.spawn(move || (name.clone(), sd.health(unit, check, file.as_deref())))
+                                    })
+                                    .collect();
+                                hs.into_iter().filter_map(|h| h.join().ok()).collect()
+                            });
+                            let _ = tx.send(Msg::Health(out));
                         });
                     }
                     Job::PreCheck(items) => {
@@ -135,6 +155,6 @@ fn run(sd: &Systemd, job: Job) -> Msg {
             let result = sd.list_actions(&unit, &custom).map_err(|e| format!("{e:#}"));
             Msg::Actions { name, result }
         }
-        Job::Act { .. } | Job::ActSeq { .. } | Job::PreCheck(_) | Job::RunAction { .. } | Job::Create { .. } => unreachable!("обрабатываются отдельными потоками"),
+        Job::Act { .. } | Job::ActSeq { .. } | Job::PreCheck(_) | Job::Health(_) | Job::RunAction { .. } | Job::Create { .. } => unreachable!("обрабатываются отдельными потоками"),
     }
 }

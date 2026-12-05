@@ -3,6 +3,7 @@ mod config;
 mod django;
 mod fmt;
 mod form;
+mod health;
 mod logo;
 mod runner;
 mod systemd;
@@ -134,7 +135,21 @@ fn run() -> Result<i32> {
             let units: Vec<&str> = services.iter().map(|s| s.unit_name()).collect();
             let statuses = sd.snapshots(&units)?;
             let rows: Vec<_> = services.into_iter().zip(statuses).collect();
-            print!("{}", view::table(&rows, view::use_color()));
+            // проверки живости идут параллельно, только у работающих сервисов
+            let health: Vec<Option<health::Health>> = std::thread::scope(|sc| {
+                let hs: Vec<_> = rows
+                    .iter()
+                    .map(|(svc, snap)| {
+                        let sd = &sd;
+                        sc.spawn(move || {
+                            let check = svc.check_spec().filter(|_| snap.status.is_running())?;
+                            Some(sd.health(svc.unit_name(), &check, svc.log_file.as_deref()))
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().ok().flatten()).collect()
+            });
+            print!("{}", view::table(&rows, &health, view::use_color()));
             Ok(0)
         }
         Cmd::Start { target } => act_many(&cfg, &sd, &target, Action::Start),

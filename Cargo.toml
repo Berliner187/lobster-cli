@@ -1,6 +1,6 @@
 [package]
 name = "lobster"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 description = "Control panel for systemd services: a CLI and a terminal UI, locally or over SSH"
 license = "MIT"

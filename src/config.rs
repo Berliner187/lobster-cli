@@ -51,6 +51,9 @@ pub struct Service {
     /// Файл логов, если сервис пишет не в journald.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_file: Option<String>,
+    /// Проверка живости: `http://127.0.0.1:8000/`, `unix:/path.sock`, `tcp://host:port`, `log:10m`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
     /// Свои команды сервиса (меню `X`): `[[service.action]]`.
     #[serde(default, rename = "action", skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<ActionCfg>,
@@ -68,6 +71,11 @@ fn default_group() -> String {
 }
 
 impl Service {
+    /// Разобранная проверка живости (корректность проверена при загрузке конфига).
+    pub fn check_spec(&self) -> Option<crate::health::Check> {
+        self.check.as_deref().and_then(|c| crate::health::parse(c).ok())
+    }
+
     pub fn unit_name(&self) -> &str {
         self.unit.as_deref().unwrap_or(&self.name)
     }
@@ -216,6 +224,11 @@ impl Config {
             if self.services[..i].iter().any(|o| o.name == s.name) {
                 bail!("имя сервиса `{}` повторяется", s.name);
             }
+            if let Some(c) = &s.check
+                && let Err(e) = crate::health::parse(c)
+            {
+                bail!("сервис `{}`: поле check: {e}", s.name);
+            }
         }
         Ok(())
     }
@@ -284,6 +297,13 @@ name = "shop-bot"
 group = "shop"
 kind = "bot"
 log_file = "/srv/shop-bot/bot.log"   # если логи не в journald
+check = "log:10m"                    # живой, если в логе была запись за 10 минут
+
+# Проверка живости (необязательно): процесс есть, но отвечает ли сервис?
+#   check = "http://127.0.0.1:8000/"      ответ с кодом ниже 500
+#   check = "unix:/var/www/app/gunicorn.sock"   то же через unix-сокет
+#   check = "tcp://127.0.0.1:8010"        порт принимает соединения
+#   check = "log:10m"                     в логе есть свежие записи (для ботов)
 "#;
 
 #[cfg(test)]

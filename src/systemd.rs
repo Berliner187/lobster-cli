@@ -3,6 +3,7 @@
 use crate::runner::{Output, Runner};
 use crate::config::ActionCfg;
 use crate::django::{self, DjangoInfo, Report};
+use crate::health::{Check, Health};
 use crate::unitgen::{self, UNIT_DIR};
 use anyhow::{Result, anyhow, bail};
 use std::collections::{HashMap, HashSet};
@@ -379,6 +380,20 @@ impl Systemd {
             Err(e) => vec![format!("(logs unavailable: {e})")],
         };
         Ok(d)
+    }
+
+    /// Проверка живости. Выполняется там же, где сервис (при ssh это сервер).
+    pub fn health(&self, unit: &str, check: &Check, log_file: Option<&str>) -> Health {
+        let argv = check.argv(unit, log_file);
+        let (prog, args) = match argv.split_first() {
+            Some((p, rest)) if p == "journalctl" => self.privileged("journalctl", rest.to_vec()),
+            Some((p, rest)) => (p.clone(), rest.to_vec()),
+            None => return Health::Fail("empty check".into()),
+        };
+        match self.runner.run(&prog, &args) {
+            Ok(o) => check.evaluate(o.code, &o.stdout, &o.stderr),
+            Err(e) => Health::Fail(format!("{e:#}")),
+        }
     }
 
     // ------------------------------------------------------------------ действия над проектом
@@ -953,5 +968,27 @@ mod tests {
         let r = sd.run_item(&items[1]);
         assert_eq!(r.level, RunLevel::Ok);
         assert!(calls.lock().unwrap().last().unwrap().starts_with("sudo -n -u www timeout -k 5 900 env -C /var/www/site"));
+    }
+
+    #[test]
+    fn health_http_ok_and_down() {
+        let c = Check::Http("http://127.0.0.1:8000/".into());
+        let (sd, calls) = fake(false, vec![ok("200")]);
+        assert_eq!(sd.health("u", &c, None), Health::Ok("HTTP 200".into()));
+        assert!(calls.lock().unwrap()[0].starts_with("curl -sS -o /dev/null -m 5 -w %{http_code} http://127.0.0.1:8000/"));
+        let refused = Output { code: 7, stdout: "000".into(), stderr: "curl: (7) Failed to connect".into() };
+        let (sd, _) = fake(false, vec![refused]);
+        assert!(!sd.health("u", &c, None).is_ok());
+    }
+
+    #[test]
+    fn health_log_check_uses_sudo_for_journal_only() {
+        let c = Check::Log { secs: 300 };
+        let (sd, calls) = fake(true, vec![ok("line\n"), ok("")]);
+        assert!(sd.health("bot", &c, None).is_ok());
+        assert!(!sd.health("bot", &c, Some("/srv/bot.log")).is_ok());
+        let c = calls.lock().unwrap();
+        assert!(c[0].starts_with("sudo -n journalctl -u bot --since 300 seconds ago"), "{}", c[0]);
+        assert!(c[1].starts_with("find /srv/bot.log -mmin -5"), "файл читаем без sudo: {}", c[1]);
     }
 }

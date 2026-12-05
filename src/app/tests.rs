@@ -83,6 +83,16 @@ fn fake_systemd_with(pending: bool, django: bool) -> (Arc<Systemd>, Calls) {
             }
             ("journalctl", _) => ok("line one\nline two \x1b[31mred\x1b[0m\n"),
             ("ps", _) => ok(PS),
+            ("curl", _) => {
+                let url = args.last().map(String::as_str).unwrap_or("");
+                if url.ends_with("/down") {
+                    Output { code: 7, stdout: "000".into(), stderr: "curl: (7) Failed to connect to 127.0.0.1 port 8001".into() }
+                } else if url.ends_with("/bad") {
+                    ok("502")
+                } else {
+                    ok("200")
+                }
+            }
             ("test", _) => Output { code: if django { 0 } else { 1 }, stdout: String::new(), stderr: String::new() },
             ("timeout", _) => {
                 let sub = args.iter().skip_while(|a| *a != "manage.py").nth(1).map(String::as_str).unwrap_or("");
@@ -410,7 +420,7 @@ fn custom_actions_from_config_are_listed_and_survive_saving() {
     a.on_key(key(KeyCode::Esc));
     a.on_key(key(KeyCode::Esc));
     type_str(&mut a, "4e");
-    for _ in 0..4 {
+    for _ in 0..5 {
         a.on_key(key(KeyCode::Enter));
     }
     let saved = Config::load(&path).unwrap();
@@ -569,6 +579,7 @@ fn add_existing_unit_via_form_saves_config() {
     }
     a.on_key(key(KeyCode::Right)); // site -> bot
     a.on_key(key(KeyCode::Enter)); // log file
+    a.on_key(key(KeyCode::Enter)); // health check
     a.on_key(key(KeyCode::Enter)); // сохранить
     assert_eq!(a.screen, Screen::Main);
     assert_eq!(a.cfg.services.len(), 4);
@@ -585,7 +596,7 @@ fn add_rejects_bad_names() {
     for (name, msg) in [("", "required"), ("all", "reserved"), ("a b", "spaces"), ("golosok", "already exists")] {
         type_str(&mut a, "a");
         type_str(&mut a, name);
-        for _ in 0..5 {
+        for _ in 0..6 {
             a.on_key(key(KeyCode::Enter));
         }
         assert_eq!(a.screen, Screen::Add, "{name}");
@@ -708,6 +719,7 @@ fn edit_renames_keeps_unit_and_moves_group() {
     type_str(&mut a, "letychka");
     a.on_key(key(KeyCode::Enter)); // kind
     a.on_key(key(KeyCode::Enter)); // log
+    a.on_key(key(KeyCode::Enter)); // health
     a.on_key(key(KeyCode::Enter)); // save
     assert_eq!(a.screen, Screen::Main, "{:?}", a.note.as_ref().map(|n| n.text.clone()));
     let names: Vec<&str> = a.cfg.services.iter().map(|s| s.name.as_str()).collect();
@@ -727,7 +739,7 @@ fn edit_rename_without_unit_pins_old_unit_name() {
     let (mut a, _, _) = app("editpin", false);
     type_str(&mut a, "a");
     type_str(&mut a, "taxi");
-    for _ in 0..5 {
+    for _ in 0..6 {
         a.on_key(key(KeyCode::Enter));
     }
     assert!(a.cfg.services.iter().any(|s| s.name == "taxi" && s.unit.is_none()));
@@ -738,7 +750,7 @@ fn edit_rename_without_unit_pins_old_unit_name() {
         a.on_key(key(KeyCode::Backspace));
     }
     type_str(&mut a, "taxi2");
-    for _ in 0..4 {
+    for _ in 0..5 {
         a.on_key(key(KeyCode::Enter));
     }
     let s = a.cfg.services.iter().find(|s| s.name == "taxi2").unwrap();
@@ -753,7 +765,7 @@ fn edit_rejects_taken_name() {
         a.on_key(key(KeyCode::Backspace));
     }
     type_str(&mut a, "letychka-web");
-    for _ in 0..4 {
+    for _ in 0..5 {
         a.on_key(key(KeyCode::Enter));
     }
     assert_eq!(a.screen, Screen::Edit);
@@ -869,6 +881,111 @@ fn print_warn() {
     type_str(&mut a, "r");
     wait(&mut a, "предупреждение", |a| a.screen == Screen::Warn);
     println!("===== WARN =====\n{}", screen_text(&a, 100, 24));
+}
+
+const CHECKED: &str = r#"
+refresh_secs = 1
+
+[[service]]
+name = "golosok"
+unit = "gunicorn-golosok"
+group = "golosok"
+check = "http://127.0.0.1:8000/ok"
+
+[[service]]
+name = "letychka-web"
+unit = "gunicorn"
+group = "letychka"
+check = "http://127.0.0.1:8001/down"
+
+[[service]]
+name = "letychka-worker"
+unit = "celery-letychka-worker"
+group = "letychka"
+kind = "worker"
+check = "log:10m"
+"#;
+
+#[test]
+fn healthy_service_shows_ok_in_the_card() {
+    let (mut a, calls, _) = app_with("hok", false, CHECKED, fake_systemd());
+    wait(&mut a, "проверка", |a| a.states.get("golosok").is_some_and(|r| matches!(r.health, Some(Health::Ok(_)))));
+    assert!(has_call(&calls, "curl -sS -o /dev/null -m 5 -w %{http_code} http://127.0.0.1:8000/ok"));
+    a.on_key(key(KeyCode::Enter));
+    let t = screen_text(&a, 120, 30);
+    assert!(t.contains("Health:") && t.contains("OK") && t.contains("HTTP 200"), "{t}");
+    assert!(a.states["golosok"].fails == 0);
+}
+
+#[test]
+fn no_reply_appears_after_two_failures_and_is_counted() {
+    let (mut a, _, _) = app_with("hdown", false, CHECKED, fake_systemd());
+    wait(&mut a, "первая неудача", |a| a.states.get("letychka-web").is_some_and(|r| r.fails >= 1));
+    if a.states["letychka-web"].fails < 2 {
+        let t = screen_text(&a, 120, 30);
+        assert!(!t.contains("NO REPLY"), "одна неудача не должна краснеть\n{t}");
+    }
+    wait(&mut a, "вторая неудача", |a| a.states.get("letychka-web").is_some_and(|r| r.fails >= 2));
+    let t = screen_text(&a, 120, 30);
+    assert!(t.contains("NO REPLY"), "{t}");
+    assert!(t.contains("1 not responding"), "{t}");
+    // здоровый сосед не пострадал
+    assert!(a.states["golosok"].fails == 0);
+    // у упавшего (FAILED) сервиса проверка не выполняется и не создаёт ложных тревог
+    assert!(a.states.get("letychka-worker").is_none_or(|r| r.health.is_none()));
+}
+
+#[test]
+fn failures_right_after_restart_are_forgiven() {
+    let (mut a, _, _) = app_with("hgrace", false, CHECKED, fake_systemd());
+    wait(&mut a, "статусы", |a| a.states.len() == 3);
+    let rs = a.states.get_mut("golosok").unwrap();
+    rs.grace_until = a.now + 20.0;
+    a.on_health(vec![("golosok".into(), Health::Fail("x".into()))]);
+    assert_eq!(a.states["golosok"].fails, 0);
+    assert!(a.states["golosok"].health.is_none());
+    a.now += 30.0;
+    a.on_health(vec![("golosok".into(), Health::Fail("x".into()))]);
+    assert_eq!(a.states["golosok"].fails, 1);
+}
+
+#[test]
+fn edit_sets_and_validates_the_check() {
+    let (mut a, _, path) = app("hedit", false);
+    type_str(&mut a, "1e");
+    for _ in 0..4 {
+        a.on_key(key(KeyCode::Enter)); // name, group, kind, log
+    }
+    type_str(&mut a, "ftp://nope");
+    a.on_key(key(KeyCode::Enter));
+    assert_eq!(a.screen, Screen::Edit);
+    assert!(a.note.as_ref().unwrap().text.contains("unknown check"), "{}", a.note.as_ref().unwrap().text);
+    for _ in 0.."ftp://nope".len() {
+        a.on_key(key(KeyCode::Backspace));
+    }
+    type_str(&mut a, "tcp://127.0.0.1:8000");
+    a.on_key(key(KeyCode::Enter));
+    assert_eq!(a.screen, Screen::Main, "{:?}", a.note.as_ref().map(|n| n.text.clone()));
+    assert_eq!(Config::load(&path).unwrap().services[0].check.as_deref(), Some("tcp://127.0.0.1:8000"));
+}
+
+#[test]
+fn bad_check_in_config_is_rejected_with_the_service_name() {
+    let err = Config::parse("[[service]]\nname = \"x\"\ncheck = \"gopher://x\"\n").unwrap_err().to_string();
+    assert!(err.contains("`x`") && err.contains("check"), "{err}");
+}
+
+/// `cargo test print_health -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn print_health() {
+    let (mut a, _, _) = app_with("printhealth", false, CHECKED, fake_systemd());
+    wait(&mut a, "вторая неудача", |a| a.states.get("letychka-web").is_some_and(|r| r.fails >= 2));
+    println!("===== MAIN =====\n{}", screen_text(&a, 120, 24));
+    type_str(&mut a, "2");
+    a.on_key(key(KeyCode::Enter));
+    wait(&mut a, "карточка", |a| a.detail.as_ref().is_some_and(|d| d.data.is_some()));
+    println!("===== CARD =====\n{}", screen_text(&a, 110, 24));
 }
 
 #[test]

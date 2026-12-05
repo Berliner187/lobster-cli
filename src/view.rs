@@ -2,6 +2,7 @@
 
 use crate::config::Service;
 use crate::fmt;
+use crate::health::Health;
 use crate::systemd::{Snapshot, Status};
 use std::io::IsTerminal;
 
@@ -42,14 +43,17 @@ fn pad(s: &str, width: usize) -> String {
 }
 
 /// Таблица статусов. Возвращает текст (с ANSI-цветами, если `color`).
-pub fn table(rows: &[(&Service, Snapshot)], color: bool) -> String {
-    let headers = ["СЕРВИС", "ГРУППА", "ТИП", "СОСТОЯНИЕ", "АПТАЙМ", "ПАМЯТЬ", "ВОРКЕРЫ", "PID", "РЕСТАРТЫ", "АВТОЗАПУСК"];
+pub fn table(rows: &[(&Service, Snapshot)], health: &[Option<Health>], color: bool) -> String {
+    let headers = ["СЕРВИС", "ГРУППА", "ТИП", "СОСТОЯНИЕ", "АПТАЙМ", "ПАМЯТЬ", "ВОРКЕРЫ", "PID", "РЕСТАРТЫ", "ОТВЕТ", "АВТОЗАПУСК"];
     let mut cells: Vec<Vec<String>> = vec![];
     let mut colors: Vec<&'static str> = vec![];
-    for (svc, snap) in rows {
+    for (ri, (svc, snap)) in rows.iter().enumerate() {
         let st = &snap.status;
         let info = snap.info.as_ref();
-        let (text, c) = state_text(st);
+        let (mut text, mut c) = state_text(st);
+        if st.is_running() && health.get(ri).and_then(|h| h.as_ref()).is_some_and(|h| !h.is_ok()) {
+            (text, c) = ("не отвечает".into(), RED);
+        }
         colors.push(c);
         let running = st.is_running();
         cells.push(vec![
@@ -62,6 +66,11 @@ pub fn table(rows: &[(&Service, Snapshot)], color: bool) -> String {
             info.filter(|i| i.workers > 0).map_or("-".into(), |i| i.workers.to_string()),
             if running { st.pid.to_string() } else { "-".into() },
             st.restarts.to_string(),
+            match health.get(ri).and_then(|h| h.as_ref()) {
+                None => "-".into(),
+                Some(h) if h.is_ok() => format!("ok ({})", h.text()),
+                Some(h) => format!("НЕТ ОТВЕТА: {}", h.text()),
+            },
             if st.enabled.is_empty() { "-".into() } else { st.enabled.clone() },
         ]);
     }
@@ -107,11 +116,12 @@ mod tests {
             (&cfg.services[0], Snapshot { status: up, info: Some(info) }),
             (&cfg.services[1], Snapshot { status: down, info: None }),
         ];
-        let t = table(&rows, false);
+        let t = table(&rows, &[Some(Health::Ok("HTTP 200".into())), None], false);
         assert!(t.contains("работает"));
         assert!(t.contains("упал"));
         assert!(t.contains("работает 1 из 2"));
         assert!(t.contains("2h 05m") && t.contains("83M"), "{t}");
+        assert!(t.contains("ok (HTTP 200)"), "{t}");
         assert!(!t.contains('\x1b'));
     }
 }
