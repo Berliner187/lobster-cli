@@ -1,0 +1,26 @@
+[package]
+name = "lobster"
+version = "0.1.0"
+edition = "2024"
+description = "Control panel for systemd services: a CLI and a terminal UI, locally or over SSH"
+license = "MIT"
+readme = "README.md"
+keywords = ["systemd", "tui", "cli", "devops"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "lob"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+crossterm = "=0.28.1"
+ratatui = { version = "=0.28.1", default-features = false, features = ["crossterm"] }
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

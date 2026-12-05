@@ -1,0 +1,879 @@
+use super::*;
+use crate::runner::{FnRunner, Output};
+use ratatui::{Terminal, backend::TestBackend};
+use std::sync::Mutex;
+
+const RUNNING: &str = "LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=4242\nActiveEnterTimestamp=Sat 2026-12-05 12:00:00 MSK\nNRestarts=0\nUnitFileState=enabled\n";
+const FAILED: &str = "LoadState=failed\nActiveState=failed\nSubState=failed\nMainPID=0\nActiveEnterTimestamp=\nNRestarts=3\nUnitFileState=enabled\n";
+const MISSING: &str = "LoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\nActiveEnterTimestamp=\nNRestarts=0\nUnitFileState=\n";
+const DETAIL: &str = "WorkingDirectory=/srv/golosok\nExecStart={ path=/srv/golosok/venv/bin/gunicorn ; argv[]=/srv/golosok/venv/bin/gunicorn app:app ; ignore_errors=no }\nFragmentPath=/etc/systemd/system/gunicorn-golosok.service\nUser=www\n";
+/// Мастер 4242 с двумя воркерами (4243, 4244), у второго есть свой потомок.
+const PS: &str = "    1     0  1000 90000\n 4242     1 20000  7500\n 4243  4242 30000  7490\n 4244  4242 31000  7490\n 4300  4244  5000  100\n";
+
+const CFG: &str = r#"
+[[service]]
+name = "golosok"
+unit = "gunicorn-golosok"
+group = "golosok"
+kind = "site"
+
+[[service]]
+name = "letychka-web"
+unit = "gunicorn"
+group = "letychka"
+kind = "site"
+
+[[service]]
+name = "letychka-worker"
+unit = "celery-letychka-worker"
+group = "letychka"
+kind = "worker"
+"#;
+
+type Calls = Arc<Mutex<Vec<String>>>;
+
+fn ok(s: &str) -> Output {
+    Output { code: 0, stdout: s.into(), stderr: String::new() }
+}
+
+/// Все юниты «работают», кроме celery-letychka-worker (он «упал»).
+/// Юнит lobster-* «появляется», когда в него записали файл через tee.
+fn fake_systemd() -> (Arc<Systemd>, Calls) {
+    fake_systemd_with(false, true)
+}
+
+/// `pending`: проверка миграций находит неприменённые миграции.
+/// `django`: у юнитов есть manage.py и python (иначе `test -f` отвечает «нет»).
+fn fake_systemd_with(pending: bool, django: bool) -> (Arc<Systemd>, Calls) {
+    let calls: Calls = Arc::new(Mutex::new(vec![]));
+    let written: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+    let c = calls.clone();
+    let runner = FnRunner(Box::new(move |prog, args, input| {
+        c.lock().unwrap().push(match input {
+            Some(i) => format!("{prog} {} <<{}", args.join(" "), i.replace('\n', "|")),
+            None => format!("{prog} {}", args.join(" ")),
+        });
+        let verb = args.first().map(String::as_str).unwrap_or("");
+        match (prog, verb) {
+            ("systemctl", "show") if args.iter().any(|a| a == "ExecStart") => ok(DETAIL),
+            ("systemctl", "show") => {
+                let mut units = vec![];
+                let mut it = args.iter().skip(1);
+                while let Some(a) = it.next() {
+                    if a == "-p" {
+                        it.next();
+                    } else if !a.starts_with("--") {
+                        units.push(a.clone());
+                    }
+                }
+                let w = written.lock().unwrap();
+                let blocks: Vec<&str> = units
+                    .iter()
+                    .map(|u| {
+                        if u == "celery-letychka-worker" {
+                            FAILED
+                        } else if u.starts_with("lobster-") && !w.contains(u) {
+                            MISSING
+                        } else {
+                            RUNNING
+                        }
+                    })
+                    .collect();
+                ok(&blocks.join("\n"))
+            }
+            ("journalctl", _) => ok("line one\nline two \x1b[31mred\x1b[0m\n"),
+            ("ps", _) => ok(PS),
+            ("test", _) => Output { code: if django { 0 } else { 1 }, stdout: String::new(), stderr: String::new() },
+            ("timeout", _) => {
+                let sub = args.iter().skip_while(|a| *a != "manage.py").nth(1).map(String::as_str).unwrap_or("");
+                match sub {
+                    "showmigrations" if pending => ok("[X]  app.0001_initial\n[ ]  app.0002_add_field\n"),
+                    "showmigrations" => ok("[X]  app.0001_initial\n"),
+                    "makemigrations" if pending => Output {
+                        code: 1,
+                        stdout: "Migrations for 'app':\n  app/migrations/0003_x.py\n    - Add field y\n".into(),
+                        stderr: String::new(),
+                    },
+                    "makemigrations" => ok("No changes detected\n"),
+                    "collectstatic" => ok("\n12 static files copied to '/s', 340 unmodified.\n"),
+                    "check" => ok("System check identified no issues (0 silenced).\n"),
+                    _ => ok(""),
+                }
+            }
+            ("id", _) => ok("deploy\n"),
+            ("tee", _) => {
+                if let Some(f) = args.last().and_then(|p| p.rsplit('/').next()) {
+                    written.lock().unwrap().push(f.trim_end_matches(".service").to_string());
+                }
+                ok("")
+            }
+            _ => ok(""),
+        }
+    }));
+    (Arc::new(Systemd::new(Box::new(runner), false).with_settle(Duration::ZERO)), calls)
+}
+
+fn tmp_cfg(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("lobster-app-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("services.toml")
+}
+
+fn app(tag: &str, splash: bool) -> (App, Calls, PathBuf) {
+    app_with(tag, splash, CFG, fake_systemd())
+}
+
+fn app_with(tag: &str, splash: bool, cfg_text: &str, fake: (Arc<Systemd>, Calls)) -> (App, Calls, PathBuf) {
+    let (sd, calls) = fake;
+    let path = tmp_cfg(tag);
+    let cfg = Config::parse(cfg_text).unwrap();
+    cfg.save(&path).unwrap();
+    (App::new(cfg, path.clone(), sd, splash), calls, path)
+}
+
+fn key(c: KeyCode) -> KeyEvent {
+    KeyEvent::new(c, KeyModifiers::NONE)
+}
+
+fn type_str(app: &mut App, s: &str) {
+    for c in s.chars() {
+        app.on_key(key(KeyCode::Char(c)));
+    }
+}
+
+/// Крутит цикл, пока условие не выполнится (фоновый поток отвечает асинхронно).
+fn wait(app: &mut App, what: &str, cond: impl Fn(&App) -> bool) {
+    for _ in 0..300 {
+        app.tick(Duration::from_millis(20));
+        if cond(app) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("не дождался: {what}");
+}
+
+fn screen_text(app: &App, w: u16, h: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    let buf = term.backend().buffer().clone();
+    (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n")
+}
+
+fn has_call(calls: &Calls, needle: &str) -> bool {
+    calls.lock().unwrap().iter().any(|c| c.contains(needle))
+}
+
+fn with_info(a: &mut App) {
+    wait(a, "метрики", |a| a.states.values().filter(|r| r.snap.as_ref().is_some_and(|s| s.info.is_some())).count() == 2);
+}
+
+#[test]
+fn main_screen_shows_services_states_and_menu() {
+    let (mut a, _, _) = app("main", false);
+    with_info(&mut a);
+    let t = screen_text(&a, 120, 30);
+    assert!(t.contains("LOBSTER/SERVICES"), "{t}");
+    assert!(t.contains("letychka-worker") && t.contains("RUNNING") && t.contains("FAILED"), "{t}");
+    assert!(t.contains("[-S]") && t.contains("Restart") && t.contains("New Service"), "{t}");
+    assert!(t.contains("2 of 3 running"), "{t}");
+    assert!(t.contains("LOBSTER/SERVICES ~L"), "{t}");
+}
+
+#[test]
+fn table_shows_uptime_memory_and_workers() {
+    let (mut a, _, _) = app("metrics", false);
+    with_info(&mut a);
+    let t = screen_text(&a, 150, 30);
+    for h in ["UPTIME", "MEM", "WRK", "PID"] {
+        assert!(t.contains(h), "нет колонки {h}\n{t}");
+    }
+    // 7500 с = 2h 05m, 86000 КиБ = 83 МиБ, 2 воркера
+    assert!(t.contains("2h 05m"), "{t}");
+    assert!(t.contains("83M"), "{t}");
+    assert!(t.contains("4242"), "{t}");
+}
+
+#[test]
+fn narrow_terminal_still_shows_menu_and_core_columns() {
+    let (mut a, _, _) = app("narrow", false);
+    with_info(&mut a);
+    let t = screen_text(&a, 80, 24);
+    assert!(t.contains("[-S]") && t.contains("[-Q]") && t.contains("golosok"), "{t}");
+    assert!(t.contains("UPTIME") && t.contains("MEM"), "{t}");
+}
+
+#[test]
+fn too_small_terminal_says_so() {
+    let (a, _, _) = app("small", false);
+    assert!(screen_text(&a, 50, 15).contains("Terminal too small"));
+}
+
+#[test]
+fn arrows_and_number_selection() {
+    let (mut a, _, _) = app("nav", false);
+    for _ in 0..3 {
+        a.on_key(key(KeyCode::Down));
+    }
+    assert_eq!(a.sel, 2);
+    a.on_key(key(KeyCode::Up));
+    assert_eq!(a.sel, 1);
+    type_str(&mut a, "3");
+    assert_eq!(a.input, "3");
+    a.on_key(key(KeyCode::Enter)); // номер + Enter открывает карточку третьего
+    assert_eq!(a.screen, Screen::Detail);
+    assert_eq!(a.detail.as_ref().unwrap().name, "letychka-worker");
+}
+
+#[test]
+fn detail_card_shows_everything() {
+    let (mut a, calls, _) = app("detail", false);
+    with_info(&mut a);
+    type_str(&mut a, "1");
+    a.on_key(key(KeyCode::Enter));
+    assert_eq!(a.screen, Screen::Detail);
+    wait(&mut a, "карточка", |a| a.detail.as_ref().is_some_and(|d| d.data.is_some()));
+    assert!(has_call(&calls, "ExecStart"));
+    let t = screen_text(&a, 110, 30);
+    for s in [
+        "LOBSTER/SERVICES/GOLOSOK",
+        "gunicorn-golosok",
+        "RUNNING",
+        "02:05:00",
+        "4242",
+        "Workers:",
+        "2   (child processes",
+        "4 processes in total",
+        "84.0 MiB",
+        "/srv/golosok",
+        "www",
+        "gunicorn app:app",
+        "line one",
+    ] {
+        assert!(t.contains(s), "нет `{s}`\n{t}");
+    }
+    assert!(!t.contains('\x1b'));
+    type_str(&mut a, "l"); // из карточки в логи и обратно
+    assert_eq!(a.screen, Screen::Logs);
+    a.on_key(key(KeyCode::Esc));
+    assert_eq!(a.screen, Screen::Detail);
+    a.on_key(key(KeyCode::Esc));
+    assert_eq!(a.screen, Screen::Main);
+}
+
+#[test]
+fn detail_restart_works_from_card() {
+    let (mut a, calls, _) = app("detailr", false);
+    a.on_key(key(KeyCode::Enter));
+    type_str(&mut a, "r");
+    wait(&mut a, "рестарт", |_| has_call(&calls, "systemctl restart gunicorn-golosok"));
+}
+
+fn call_index(calls: &Calls, exact: &str) -> Option<usize> {
+    calls.lock().unwrap().iter().position(|c| c == exact)
+}
+
+#[test]
+fn restart_with_pending_migrations_warns_and_waits_for_decision() {
+    let (mut a, calls, _) = app_with("warn", false, CFG, fake_systemd_with(true, true));
+    type_str(&mut a, "r");
+    wait(&mut a, "предупреждение", |a| a.screen == Screen::Warn);
+    let t = screen_text(&a, 110, 30);
+    for s in [
+        "LOBSTER/MIGRATION-WARNING",
+        "golosok",
+        "not applied to the database: app.0002_add_field",
+        "models changed, migration file missing",
+        "never runs migrations",
+        "[Y] restart anyway",
+    ] {
+        assert!(t.contains(s), "нет `{s}`\n{t}");
+    }
+    assert!(!has_call(&calls, "systemctl restart"), "без решения рестарта нет");
+
+    type_str(&mut a, "n");
+    assert_eq!(a.screen, Screen::Main);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!has_call(&calls, "systemctl restart"));
+    assert!(a.states.values().all(|r| r.busy.is_none()), "CHECKING не должен залипнуть");
+
+    type_str(&mut a, "r");
+    wait(&mut a, "предупреждение", |a| a.screen == Screen::Warn);
+    type_str(&mut a, "y");
+    wait(&mut a, "рестарт", |_| has_call(&calls, "systemctl restart gunicorn-golosok"));
+    // главное обещание: ни разу не вызван migrate
+    assert!(calls.lock().unwrap().iter().all(|c| !c.contains("manage.py migrate")), "{:?}", calls.lock().unwrap());
+}
+
+#[test]
+fn restart_of_clean_project_goes_straight_through() {
+    let (mut a, calls, _) = app("cleanrestart", false);
+    type_str(&mut a, "r");
+    wait(&mut a, "рестарт", |_| has_call(&calls, "systemctl restart gunicorn-golosok"));
+    assert_ne!(a.screen, Screen::Warn);
+    assert!(has_call(&calls, "showmigrations --plan"), "проверка всё же была");
+}
+
+#[test]
+fn restart_of_non_django_service_skips_the_check() {
+    let (mut a, calls, _) = app_with("nodj", false, CFG, fake_systemd_with(true, false));
+    type_str(&mut a, "r");
+    wait(&mut a, "рестарт", |_| has_call(&calls, "systemctl restart gunicorn-golosok"));
+    assert!(!has_call(&calls, "showmigrations"));
+}
+
+#[test]
+fn w_restarts_whole_group_workers_first() {
+    let (mut a, calls, _) = app("whole", false);
+    a.on_key(key(KeyCode::Down)); // letychka-web (site); в группе ещё letychka-worker
+    type_str(&mut a, "w");
+    assert_eq!(a.screen, Screen::Confirm);
+    let t = screen_text(&a, 100, 30);
+    assert!(t.contains("Restart") && t.contains("2 services"), "{t}");
+    type_str(&mut a, "y");
+    wait(&mut a, "оба рестарта", |_| {
+        call_index(&calls, "systemctl restart gunicorn").is_some() && call_index(&calls, "systemctl restart celery-letychka-worker").is_some()
+    });
+    let w = call_index(&calls, "systemctl restart celery-letychka-worker").unwrap();
+    let web = call_index(&calls, "systemctl restart gunicorn").unwrap();
+    assert!(w < web, "воркер должен перезапуститься раньше веба: {:?}", calls.lock().unwrap());
+    assert!(!has_call(&calls, "restart gunicorn-golosok"), "чужая группа не затронута");
+}
+
+#[test]
+fn stop_order_is_reverse_of_start_order() {
+    let (a, _, _) = app("rank", false);
+    assert!(a.rank("letychka-worker", Action::Restart) < a.rank("letychka-web", Action::Restart));
+    assert!(a.rank("letychka-web", Action::Stop) < a.rank("letychka-worker", Action::Stop));
+}
+
+#[test]
+fn actions_menu_runs_collectstatic_and_shows_the_totals() {
+    let (mut a, calls, _) = app("actions", false);
+    type_str(&mut a, "x");
+    assert_eq!(a.screen, Screen::Actions);
+    wait(&mut a, "действия", |a| a.actions.as_ref().is_some_and(|v| v.items.is_some()));
+    let t = screen_text(&a, 110, 30);
+    for s in ["LOBSTER/ACTIONS/GOLOSOK", "Collect static files", "Django check", "Show unapplied migrations", "Migration check (read-only)", "Nothing here runs migrate"] {
+        assert!(t.contains(s), "нет `{s}`\n{t}");
+    }
+    a.on_key(key(KeyCode::Enter)); // collectstatic
+    assert_eq!(a.screen, Screen::Output);
+    wait(&mut a, "результат", |a| a.output.as_ref().is_some_and(|o| !o.running));
+    let t = screen_text(&a, 110, 30);
+    assert!(t.contains("[ OK ]") && t.contains("12 static files copied to '/s', 340 unmodified."), "{t}");
+    assert!(has_call(&calls, "collectstatic --noinput"));
+    a.on_key(key(KeyCode::Esc));
+    assert_eq!(a.screen, Screen::Actions);
+    a.on_key(key(KeyCode::Esc));
+    assert_eq!(a.screen, Screen::Main);
+}
+
+#[test]
+fn migration_check_action_shows_warning_level_with_details() {
+    let (mut a, calls, _) = app_with("mcheck", false, CFG, fake_systemd_with(true, true));
+    type_str(&mut a, "x");
+    wait(&mut a, "действия", |a| a.actions.as_ref().is_some_and(|v| v.items.is_some()));
+    type_str(&mut a, "4");
+    a.on_key(key(KeyCode::Enter));
+    wait(&mut a, "результат", |a| a.output.as_ref().is_some_and(|o| !o.running));
+    let t = screen_text(&a, 110, 30);
+    assert!(t.contains("[WARN]") && t.contains("app.0002_add_field"), "{t}");
+    assert!(t.contains("Migrations for 'app'"), "полный вывод виден\n{t}");
+    assert!(calls.lock().unwrap().iter().all(|c| !c.contains("manage.py migrate")));
+}
+
+#[test]
+fn actions_for_non_django_service_explain_themselves() {
+    let (mut a, _, _) = app_with("noact", false, CFG, fake_systemd_with(false, false));
+    type_str(&mut a, "x");
+    wait(&mut a, "действия", |a| a.actions.as_ref().is_some_and(|v| v.items.is_some()));
+    let t = screen_text(&a, 120, 30);
+    assert!(t.contains("No actions for this service") && t.contains("[[service.action]]"), "{t}");
+}
+
+#[test]
+fn custom_actions_from_config_are_listed_and_survive_saving() {
+    let cfg = format!(
+        "{CFG}\n[[service]]\nname = \"zames\"\nunit = \"zames\"\ngroup = \"zames\"\n\n[[service.action]]\nname = \"Clear sessions\"\ncommand = \"/srv/golosok/venv/bin/python manage.py clearsessions\"\n"
+    );
+    let (mut a, calls, path) = app_with("custom", false, &cfg, fake_systemd_with(false, false));
+    type_str(&mut a, "4"); // zames
+    type_str(&mut a, "x");
+    wait(&mut a, "действия", |a| a.actions.as_ref().is_some_and(|v| v.items.is_some()));
+    assert!(screen_text(&a, 110, 30).contains("Clear sessions"));
+    a.on_key(key(KeyCode::Enter));
+    wait(&mut a, "результат", |a| a.output.as_ref().is_some_and(|o| !o.running));
+    assert!(has_call(&calls, "env -C /srv/golosok /srv/golosok/venv/bin/python manage.py clearsessions"), "{:?}", calls.lock().unwrap());
+    // сохранение конфига (например, после правки) не теряет действия
+    a.on_key(key(KeyCode::Esc));
+    a.on_key(key(KeyCode::Esc));
+    type_str(&mut a, "4e");
+    for _ in 0..4 {
+        a.on_key(key(KeyCode::Enter));
+    }
+    let saved = Config::load(&path).unwrap();
+    assert_eq!(saved.services.iter().find(|s| s.name == "zames").unwrap().actions.len(), 1);
+}
+
+#[test]
+fn restart_runs_immediately_and_reports() {
+    let (mut a, calls, _) = app("restart", false);
+    type_str(&mut a, "r");
+    assert_eq!(a.screen, Screen::Main);
+    wait(&mut a, "рестарт", |a| a.note.as_ref().is_some_and(|n| n.text.contains("[ OK ]")));
+    assert!(has_call(&calls, "systemctl restart gunicorn-golosok"));
+    assert!(a.note.as_ref().unwrap().text.contains("golosok: restarted"));
+}
+
+#[test]
+fn stop_requires_confirmation() {
+    let (mut a, calls, _) = app("stop", false);
+    type_str(&mut a, "t");
+    assert_eq!(a.screen, Screen::Confirm);
+    assert!(screen_text(&a, 100, 30).contains("Stop"));
+    type_str(&mut a, "n");
+    assert_eq!(a.screen, Screen::Main);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!has_call(&calls, "systemctl stop"));
+
+    type_str(&mut a, "t");
+    type_str(&mut a, "y");
+    wait(&mut a, "stop", |_| has_call(&calls, "systemctl stop gunicorn-golosok"));
+}
+
+#[test]
+fn group_scope_is_visible_and_acts_on_whole_group() {
+    let (mut a, calls, _) = app("group", false);
+    with_info(&mut a);
+    a.on_key(key(KeyCode::Down)); // letychka-web
+    assert_eq!(a.sel, 1);
+    let before = screen_text(&a, 120, 30);
+    assert!(before.contains("scope: service"), "{before}");
+    type_str(&mut a, "g");
+    assert!(a.scope_group);
+    let t = screen_text(&a, 120, 30);
+    assert!(t.contains("scope: GROUP letychka (2)"), "{t}");
+    assert!(t.contains("+[3]"), "строка группы не помечена\n{t}");
+    assert!(t.contains("Scope: GROUP"), "{t}");
+    assert!(a.note.as_ref().unwrap().text.contains("every service in the selected group"));
+    type_str(&mut a, "r");
+    assert_eq!(a.screen, Screen::Confirm);
+    let t = screen_text(&a, 100, 30);
+    assert!(t.contains("2 services") && t.contains("letychka-web") && t.contains("letychka-worker"), "{t}");
+    assert!(!t.contains("   golosok"), "{t}");
+    type_str(&mut a, "y");
+    wait(&mut a, "оба рестарта", |_| {
+        has_call(&calls, "systemctl restart gunicorn") && has_call(&calls, "systemctl restart celery-letychka-worker")
+    });
+    assert!(!has_call(&calls, "restart gunicorn-golosok"));
+}
+
+#[test]
+fn restarted_service_that_stays_failed_shows_fail() {
+    let (mut a, _, _) = app("fail", false);
+    type_str(&mut a, "3r");
+    wait(&mut a, "ошибка", |a| a.note.as_ref().is_some_and(|n| n.text.contains("[FAIL]")));
+    assert!(a.note.as_ref().unwrap().text.contains("letychka-worker"));
+}
+
+#[test]
+fn logs_screen_loads_sanitizes_and_scrolls() {
+    let (mut a, calls, _) = app("logs", false);
+    type_str(&mut a, "l");
+    assert_eq!(a.screen, Screen::Logs);
+    wait(&mut a, "логи", |a| a.logs.as_ref().is_some_and(|l| !l.lines.is_empty()));
+    assert!(has_call(&calls, "journalctl -u gunicorn-golosok"));
+    let t = screen_text(&a, 100, 30);
+    assert!(t.contains("LOBSTER/LOGS/GOLOSOK") && t.contains("line one") && t.contains("line two"), "{t}");
+    assert!(!t.contains('\x1b'), "управляющие символы попали на экран");
+    a.on_key(key(KeyCode::Up));
+    assert!(!a.logs.as_ref().unwrap().follow);
+    a.on_key(key(KeyCode::End));
+    assert!(a.logs.as_ref().unwrap().follow);
+    a.on_key(key(KeyCode::Esc));
+    assert_eq!(a.screen, Screen::Main);
+}
+
+#[test]
+fn log_levels_by_whole_words() {
+    assert_eq!(level("2026 [ERROR] boom"), Level::Error);
+    assert_eq!(level("Traceback (most recent call last):"), Level::Error);
+    assert_eq!(level("unit Failed to start"), Level::Error);
+    assert_eq!(level("WARNING: slow"), Level::Warn);
+    assert_eq!(level("DEBUG cache hit"), Level::Debug);
+    assert_eq!(level("errors=0 terror"), Level::Info);
+    assert_eq!(level("INFO started"), Level::Info);
+    assert_eq!(level("warn then error"), Level::Error);
+}
+
+#[test]
+fn long_log_lines_scroll_sideways() {
+    let (mut a, _, _) = app("hscroll", false);
+    type_str(&mut a, "l");
+    wait(&mut a, "логи", |a| a.logs.as_ref().is_some_and(|l| !l.lines.is_empty()));
+    let long = format!("START {} END-MARKER", "x".repeat(200));
+    a.logs.as_mut().unwrap().lines = vec![long, "[ERROR] short".into()];
+    let t = screen_text(&a, 100, 30);
+    assert!(t.contains("START") && !t.contains("END-MARKER"), "{t}");
+    assert!(t.contains("col 0") && t.contains('>'), "{t}");
+    for _ in 0..30 {
+        a.on_key(key(KeyCode::Right));
+    }
+    let t = screen_text(&a, 100, 30);
+    assert!(t.contains("END-MARKER") && !t.contains("START") && !t.contains('>'), "{t}");
+    let max = a.logs.as_ref().unwrap().hscroll;
+    a.on_key(key(KeyCode::Right));
+    assert_eq!(a.logs.as_ref().unwrap().hscroll, max, "дальше конца не уезжаем");
+    a.on_key(key(KeyCode::Left));
+    assert_eq!(a.logs.as_ref().unwrap().hscroll, max - 8);
+    type_str(&mut a, "0");
+    assert_eq!(a.logs.as_ref().unwrap().hscroll, 0);
+}
+
+#[test]
+fn log_g_and_e_jump_top_and_end() {
+    let (mut a, _, _) = app("ge", false);
+    type_str(&mut a, "l");
+    wait(&mut a, "логи", |a| a.logs.as_ref().is_some_and(|l| !l.lines.is_empty()));
+    a.logs.as_mut().unwrap().lines = (0..100).map(|i| format!("row {i}")).collect();
+    type_str(&mut a, "g");
+    let l = a.logs.as_ref().unwrap();
+    assert_eq!((l.scroll, l.follow), (99, false));
+    type_str(&mut a, "e");
+    let l = a.logs.as_ref().unwrap();
+    assert_eq!((l.scroll, l.follow), (0, true));
+}
+
+#[test]
+fn sanitize_strips_escapes_and_controls() {
+    assert_eq!(sanitize("a\x1b[31mb\x07\r\tc"), "ab    c");
+    assert_eq!(sanitize("\x1b[1;32mOK\x1b[0m done"), "OK done");
+    assert_eq!(sanitize("x\x1b]0;evil title\x07y"), "xy");
+    assert_eq!(sanitize("x\x1b]8;;http://a\x1b\\link\x1b]8;;\x1b\\"), "xlink");
+    assert_eq!(sanitize("tail\x1b"), "tail");
+    assert_eq!(sanitize("a\x1bcb"), "ab");
+    assert_eq!(sanitize("привет"), "привет");
+}
+
+#[test]
+fn add_existing_unit_via_form_saves_config() {
+    let (mut a, _, path) = app("add", false);
+    type_str(&mut a, "a");
+    assert_eq!(a.screen, Screen::Add);
+    assert!(screen_text(&a, 100, 30).contains("LOBSTER/ADD-EXISTING-UNIT"));
+    type_str(&mut a, "taxi-watcher");
+    for _ in 0..3 {
+        a.on_key(key(KeyCode::Enter)); // unit, group, kind
+    }
+    a.on_key(key(KeyCode::Right)); // site -> bot
+    a.on_key(key(KeyCode::Enter)); // log file
+    a.on_key(key(KeyCode::Enter)); // сохранить
+    assert_eq!(a.screen, Screen::Main);
+    assert_eq!(a.cfg.services.len(), 4);
+    assert_eq!(a.sel, 1, "новый сервис встаёт в конец своей группы golosok");
+    let saved = Config::load(&path).unwrap();
+    let s = saved.services.iter().find(|s| s.name == "taxi-watcher").unwrap();
+    assert_eq!((s.name.as_str(), s.kind, s.group.as_str()), ("taxi-watcher", Kind::Bot, "golosok"));
+    assert!(s.unit.is_none());
+}
+
+#[test]
+fn add_rejects_bad_names() {
+    let (mut a, _, _) = app("addbad", false);
+    for (name, msg) in [("", "required"), ("all", "reserved"), ("a b", "spaces"), ("golosok", "already exists")] {
+        type_str(&mut a, "a");
+        type_str(&mut a, name);
+        for _ in 0..5 {
+            a.on_key(key(KeyCode::Enter));
+        }
+        assert_eq!(a.screen, Screen::Add, "{name}");
+        assert!(a.note.as_ref().unwrap().text.contains(msg), "{name}: {}", a.note.as_ref().unwrap().text);
+        a.on_key(key(KeyCode::Esc));
+    }
+    assert_eq!(a.cfg.services.len(), 3);
+}
+
+/// Заполняет форму N: поля по порядку, Enter после каждого.
+fn fill_new(a: &mut App, name: &str, cmd: &str, dir: &str) {
+    type_str(a, "n");
+    assert_eq!(a.screen, Screen::New);
+    for v in [name, cmd, dir] {
+        type_str(a, v);
+        a.on_key(key(KeyCode::Enter));
+    }
+    // группа (уже заполнена), тип (бот по умолчанию), пользователь (из whoami), env
+    for _ in 0..4 {
+        a.on_key(key(KeyCode::Enter));
+    }
+}
+
+#[test]
+fn new_service_preview_then_create() {
+    let (mut a, calls, path) = app("new", false);
+    wait(&mut a, "whoami", |a| a.target_user.is_some());
+    fill_new(&mut a, "newbot", "venv/bin/python bot.py", "/srv/newbot");
+    assert_eq!(a.screen, Screen::Preview, "{:?}", a.note.as_ref().map(|n| n.text.clone()));
+    let t = screen_text(&a, 110, 34);
+    for s in [
+        "/etc/systemd/system/lobster-newbot.service",
+        "ExecStart=/srv/newbot/venv/bin/python bot.py",
+        "WorkingDirectory=/srv/newbot",
+        "User=deploy",
+        "Restart=always",
+        "[Y] create and start",
+    ] {
+        assert!(t.contains(s), "нет `{s}`\n{t}");
+    }
+    assert!(!has_call(&calls, "tee"), "до подтверждения ничего не пишем");
+
+    type_str(&mut a, "y");
+    assert_eq!(a.screen, Screen::Main);
+    wait(&mut a, "создание", |a| a.note.as_ref().is_some_and(|n| n.text.contains("created")));
+    assert!(has_call(&calls, "tee /etc/systemd/system/lobster-newbot.service"));
+    assert!(has_call(&calls, "ExecStart=/srv/newbot/venv/bin/python bot.py"));
+    assert!(has_call(&calls, "systemctl daemon-reload"));
+    assert!(has_call(&calls, "systemctl enable --now lobster-newbot"));
+    assert_eq!(a.cfg.services.len(), 4);
+    let saved = Config::load(&path).unwrap();
+    let s = saved.services.iter().find(|s| s.name == "newbot").unwrap();
+    assert_eq!((s.name.as_str(), s.unit_name(), s.kind), ("newbot", "lobster-newbot", Kind::Bot));
+}
+
+#[test]
+fn new_service_back_from_preview_keeps_form() {
+    let (mut a, calls, _) = app("newback", false);
+    wait(&mut a, "whoami", |a| a.target_user.is_some());
+    fill_new(&mut a, "newbot", "venv/bin/python bot.py", "/srv/newbot");
+    assert_eq!(a.screen, Screen::Preview);
+    type_str(&mut a, "n");
+    assert_eq!(a.screen, Screen::New);
+    assert_eq!(a.form.value(0), "newbot");
+    assert!(!has_call(&calls, "tee"));
+    assert_eq!(a.cfg.services.len(), 3);
+}
+
+#[test]
+fn new_service_rejects_bad_input_without_leaving_form() {
+    let (mut a, calls, _) = app("newbad", false);
+    wait(&mut a, "whoami", |a| a.target_user.is_some());
+    // оболочечный синтаксис в команде
+    fill_new(&mut a, "bot2", "venv/bin/python bot.py && rm -rf /", "/srv/b");
+    assert_eq!(a.screen, Screen::New);
+    assert!(a.note.is_some());
+    a.on_key(key(KeyCode::Esc));
+    // относительный workdir
+    fill_new(&mut a, "bot3", "/usr/bin/python3 bot.py", "srv/b");
+    assert_eq!(a.screen, Screen::New);
+    a.on_key(key(KeyCode::Esc));
+    // имя уже занято
+    fill_new(&mut a, "golosok", "/usr/bin/python3 bot.py", "/srv/b");
+    assert_eq!(a.screen, Screen::New);
+    assert!(a.note.as_ref().unwrap().text.contains("already exists"));
+    assert!(!has_call(&calls, "tee"));
+    assert_eq!(a.cfg.services.len(), 3);
+}
+
+#[test]
+fn list_is_split_into_group_segments() {
+    let (mut a, _, _) = app("segments", false);
+    with_info(&mut a);
+    let t = screen_text(&a, 120, 30);
+    for s in ["---- GOLOSOK 1 of 1 running", "---- LETYCHKA 1 of 2 running"] {
+        assert!(t.contains(s), "нет `{s}`\n{t}");
+    }
+    let g = t.find("---- GOLOSOK").unwrap();
+    let l = t.find("---- LETYCHKA").unwrap();
+    assert!(g < t.find("golosok  ").unwrap() && t.find("golosok  ").unwrap() < l, "{t}");
+    assert!(l < t.find("letychka-web").unwrap() && l < t.find("letychka-worker").unwrap(), "{t}");
+}
+
+#[test]
+fn edit_renames_keeps_unit_and_moves_group() {
+    let (mut a, calls, path) = app("edit", false);
+    type_str(&mut a, "1e");
+    assert_eq!(a.screen, Screen::Edit);
+    assert!(screen_text(&a, 100, 30).contains("LOBSTER/EDIT-SERVICE"));
+    assert_eq!(a.form.value(0), "golosok");
+    // имя: стереть и ввести новое
+    for _ in 0.."golosok".len() {
+        a.on_key(key(KeyCode::Backspace));
+    }
+    type_str(&mut a, "golos");
+    a.on_key(key(KeyCode::Enter));
+    for _ in 0.."golosok".len() {
+        a.on_key(key(KeyCode::Backspace));
+    }
+    type_str(&mut a, "letychka");
+    a.on_key(key(KeyCode::Enter)); // kind
+    a.on_key(key(KeyCode::Enter)); // log
+    a.on_key(key(KeyCode::Enter)); // save
+    assert_eq!(a.screen, Screen::Main, "{:?}", a.note.as_ref().map(|n| n.text.clone()));
+    let names: Vec<&str> = a.cfg.services.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["golos", "letychka-web", "letychka-worker"]);
+    assert_eq!(a.cfg.services[0].unit_name(), "gunicorn-golosok");
+    assert_eq!(a.cfg.services[0].group, "letychka");
+    assert_eq!(a.sel, 0);
+    let saved = Config::load(&path).unwrap();
+    assert_eq!(saved.services[0].name, "golos");
+    // действия идут на прежний юнит
+    type_str(&mut a, "r");
+    wait(&mut a, "рестарт", |_| has_call(&calls, "systemctl restart gunicorn-golosok"));
+}
+
+#[test]
+fn edit_rename_without_unit_pins_old_unit_name() {
+    let (mut a, _, _) = app("editpin", false);
+    type_str(&mut a, "a");
+    type_str(&mut a, "taxi");
+    for _ in 0..5 {
+        a.on_key(key(KeyCode::Enter));
+    }
+    assert!(a.cfg.services.iter().any(|s| s.name == "taxi" && s.unit.is_none()));
+    let i = a.cfg.services.iter().position(|s| s.name == "taxi").unwrap();
+    a.sel = i;
+    type_str(&mut a, "e");
+    for _ in 0..4 {
+        a.on_key(key(KeyCode::Backspace));
+    }
+    type_str(&mut a, "taxi2");
+    for _ in 0..4 {
+        a.on_key(key(KeyCode::Enter));
+    }
+    let s = a.cfg.services.iter().find(|s| s.name == "taxi2").unwrap();
+    assert_eq!(s.unit_name(), "taxi", "переименование не должно менять имя юнита");
+}
+
+#[test]
+fn edit_rejects_taken_name() {
+    let (mut a, _, _) = app("edittaken", false);
+    type_str(&mut a, "1e");
+    for _ in 0.."golosok".len() {
+        a.on_key(key(KeyCode::Backspace));
+    }
+    type_str(&mut a, "letychka-web");
+    for _ in 0..4 {
+        a.on_key(key(KeyCode::Enter));
+    }
+    assert_eq!(a.screen, Screen::Edit);
+    assert!(a.note.as_ref().unwrap().text.contains("already exists"));
+    assert_eq!(a.cfg.services[0].name, "golosok");
+}
+
+#[test]
+fn remove_service_needs_confirm_and_saves() {
+    let (mut a, _, path) = app("remove", false);
+    type_str(&mut a, "2d");
+    assert_eq!(a.screen, Screen::Confirm);
+    assert!(screen_text(&a, 100, 30).contains("not touched"));
+    type_str(&mut a, "n");
+    assert_eq!(a.cfg.services.len(), 3);
+    type_str(&mut a, "2d");
+    type_str(&mut a, "y");
+    assert_eq!(a.screen, Screen::Main);
+    assert_eq!(a.cfg.services.len(), 2);
+    let saved = Config::load(&path).unwrap();
+    assert!(saved.services.iter().all(|s| s.name != "letychka-web"));
+}
+
+#[test]
+fn refresh_interval_comes_from_config() {
+    let (sd, calls) = fake_systemd();
+    let mut cfg = Config::parse(CFG).unwrap();
+    cfg.refresh_secs = 5;
+    let mut a = App::new(cfg, tmp_cfg("interval"), sd, false);
+    let count = |c: &Calls| c.lock().unwrap().iter().filter(|x| x.starts_with("systemctl show") && !x.contains("ExecStart")).count();
+    wait(&mut a, "первое обновление", |_| count(&calls) >= 1);
+    for _ in 0..50 {
+        a.tick(Duration::from_millis(60)); // 3 с: меньше 5
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(count(&calls), 1, "обновилось раньше срока");
+    a.tick(Duration::from_secs(3));
+    wait(&mut a, "второе обновление", |_| count(&calls) >= 2);
+}
+
+#[test]
+fn splash_advances_by_time_and_by_key() {
+    let (mut a, _, _) = app("splash", true);
+    assert_eq!(a.screen, Screen::Splash);
+    a.on_key(key(KeyCode::Char('x')));
+    assert_eq!(a.screen, Screen::Main);
+    assert!(!a.quit, "клавиша на заставке не должна выходить");
+
+    let (mut b, _, _) = app("splash2", true);
+    for _ in 0..200 {
+        b.tick(Duration::from_millis(20));
+    }
+    assert_eq!(b.screen, Screen::Main);
+}
+
+#[test]
+fn quit_keys() {
+    let (mut a, _, _) = app("quit", false);
+    type_str(&mut a, "q");
+    assert!(a.quit);
+    let (mut b, _, _) = app("quit2", false);
+    b.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(b.quit);
+}
+
+#[test]
+fn empty_config_shows_hint() {
+    let (sd, _) = fake_systemd();
+    let a = App::new(Config::default(), tmp_cfg("empty"), sd, false);
+    let t = screen_text(&a, 100, 30);
+    assert!(t.contains("press N to create one"), "{t}");
+}
+
+/// Вспомогательный просмотр: `cargo test print_screens -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn print_screens() {
+    let (mut a, _, _) = app("print", true);
+    with_info(&mut a);
+    a.tick(Duration::from_millis(1800));
+    a.on_key(key(KeyCode::Char(' ')));
+    type_str(&mut a, "2");
+    a.tick(Duration::from_millis(300));
+    println!("===== MAIN 80x24 =====\n{}", screen_text(&a, 80, 24));
+    println!("===== MAIN 120x28 (wide) =====\n{}", screen_text(&a, 120, 28));
+    type_str(&mut a, "g");
+    println!("===== MAIN scope GROUP =====\n{}", screen_text(&a, 120, 28));
+    type_str(&mut a, "g");
+    a.on_key(key(KeyCode::Enter));
+    wait(&mut a, "карточка", |a| a.detail.as_ref().is_some_and(|d| d.data.is_some()));
+    println!("===== DETAIL =====\n{}", screen_text(&a, 110, 28));
+    a.on_key(key(KeyCode::Esc));
+    wait(&mut a, "whoami", |a| a.target_user.is_some());
+    fill_new(&mut a, "newbot", "venv/bin/python bot.py", "/srv/newbot");
+    println!("===== PREVIEW =====\n{}", screen_text(&a, 110, 30));
+    a.on_key(key(KeyCode::Esc));
+    a.on_key(key(KeyCode::Esc));
+    a.on_key(key(KeyCode::Esc));
+    type_str(&mut a, "x");
+    wait(&mut a, "действия", |a| a.actions.as_ref().is_some_and(|v| v.items.is_some()));
+    println!("===== ACTIONS =====\n{}", screen_text(&a, 100, 24));
+    a.on_key(key(KeyCode::Enter));
+    wait(&mut a, "результат", |a| a.output.as_ref().is_some_and(|o| !o.running));
+    println!("===== RESULT =====\n{}", screen_text(&a, 100, 24));
+    println!("===== NEW FORM =====\n{}", screen_text(&a, 100, 28));
+}
+
+/// `cargo test print_warn -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn print_warn() {
+    let (mut a, _, _) = app_with("printwarn", false, CFG, fake_systemd_with(true, true));
+    type_str(&mut a, "r");
+    wait(&mut a, "предупреждение", |a| a.screen == Screen::Warn);
+    println!("===== WARN =====\n{}", screen_text(&a, 100, 24));
+}
+
+#[test]
+fn fit_pads_and_truncates() {
+    assert_eq!(fit("ab", 4), "ab  ");
+    assert_eq!(fit("abcdef", 4), "abc~");
+    assert_eq!(fit("бот", 5), "бот  ");
+}

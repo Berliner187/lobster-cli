@@ -1,0 +1,140 @@
+//! Фоновая работа: интерфейс не должен «замирать» на медленном ssh или рестарте.
+
+use crate::config::{ActionCfg, Service};
+use crate::django::Report;
+use crate::systemd::{Action, ActionItem, Detail, RunResult, Snapshot, Status, Systemd};
+use std::sync::{Arc, mpsc};
+use std::thread;
+
+pub enum Job {
+    /// (имя сервиса, имя юнита)
+    Refresh(Vec<(String, String)>),
+    Act { name: String, unit: String, action: Action },
+    /// Несколько сервисов строго по очереди (порядок важен: воркеры раньше веба).
+    ActSeq { items: Vec<(String, String)>, action: Action },
+    /// Проверка миграций перед рестартом: (имя, юнит). Не-Django пропускаются.
+    PreCheck(Vec<(String, String)>),
+    /// Меню действий сервиса.
+    Actions { name: String, unit: String, custom: Vec<ActionCfg> },
+    RunAction { item: ActionItem },
+    Logs { name: String, unit: String, lines: usize, file: Option<String> },
+    Detail { name: String, unit: String, file: Option<String> },
+    WhoAmI,
+    /// Создать юнит и добавить сервис в список, если файл записан.
+    Create { svc: Service, unit: String, text: String },
+}
+
+pub enum Msg {
+    Statuses(Result<Vec<(String, Snapshot)>, String>),
+    ActDone { name: String, action: Action, result: Result<Status, String> },
+    Logs { name: String, result: Result<String, String> },
+    Detail { name: String, result: Result<Detail, String> },
+    /// Сервисы, у которых проверка нашла проблемы или не смогла отработать.
+    PreCheck(Vec<(String, Report)>),
+    Actions { name: String, result: Result<Vec<ActionItem>, String> },
+    ActionDone { title: String, result: RunResult },
+    User(Result<String, String>),
+    Created { svc: Service, written: bool, result: Result<Status, String> },
+}
+
+pub struct Worker {
+    pub tx: mpsc::Sender<Job>,
+    pub rx: mpsc::Receiver<Msg>,
+}
+
+impl Worker {
+    pub fn spawn(sd: Arc<Systemd>) -> Worker {
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let (msg_tx, msg_rx) = mpsc::channel::<Msg>();
+        thread::spawn(move || {
+            while let Ok(job) = job_rx.recv() {
+                match job {
+                    // долгие задачи идут в отдельных потоках: группа не ждёт друг друга,
+                    // а обновление статусов не стоит за рестартом
+                    Job::Act { name, unit, action } => {
+                        let (sd, tx) = (Arc::clone(&sd), msg_tx.clone());
+                        thread::spawn(move || {
+                            let result = sd.act(&unit, action).map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(Msg::ActDone { name, action, result });
+                        });
+                    }
+                    Job::ActSeq { items, action } => {
+                        let (sd, tx) = (Arc::clone(&sd), msg_tx.clone());
+                        thread::spawn(move || {
+                            for (name, unit) in items {
+                                let result = sd.act(&unit, action).map_err(|e| format!("{e:#}"));
+                                let _ = tx.send(Msg::ActDone { name, action, result });
+                            }
+                        });
+                    }
+                    Job::RunAction { item } => {
+                        let (sd, tx) = (Arc::clone(&sd), msg_tx.clone());
+                        thread::spawn(move || {
+                            let title = item.title.clone();
+                            let result = sd.run_item(&item);
+                            let _ = tx.send(Msg::ActionDone { title, result });
+                        });
+                    }
+                    Job::PreCheck(items) => {
+                        let (sd, tx) = (Arc::clone(&sd), msg_tx.clone());
+                        thread::spawn(move || {
+                            let mut bad = vec![];
+                            for (name, unit) in items {
+                                match sd.precheck(&unit) {
+                                    Ok(Some(r)) if !r.is_clean() => bad.push((name, r)),
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        let r = Report { errors: vec![format!("{e:#}")], ..Report::default() };
+                                        bad.push((name, r));
+                                    }
+                                }
+                            }
+                            let _ = tx.send(Msg::PreCheck(bad));
+                        });
+                    }
+                    Job::Create { svc, unit, text } => {
+                        let (sd, tx) = (Arc::clone(&sd), msg_tx.clone());
+                        thread::spawn(move || {
+                            let out = sd.create_unit(&unit, &text);
+                            let result = out.result.map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(Msg::Created { svc, written: out.written, result });
+                        });
+                    }
+                    other => {
+                        if msg_tx.send(run(&sd, other)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Worker { tx: job_tx, rx: msg_rx }
+    }
+}
+
+fn run(sd: &Systemd, job: Job) -> Msg {
+    match job {
+        Job::Refresh(pairs) => {
+            let units: Vec<&str> = pairs.iter().map(|(_, u)| u.as_str()).collect();
+            let res = sd
+                .snapshots(&units)
+                .map(|st| pairs.iter().map(|(n, _)| n.clone()).zip(st).collect())
+                .map_err(|e| format!("{e:#}"));
+            Msg::Statuses(res)
+        }
+        Job::Logs { name, unit, lines, file } => {
+            let result = sd.logs(&unit, lines, file.as_deref()).map_err(|e| format!("{e:#}"));
+            Msg::Logs { name, result }
+        }
+        Job::Detail { name, unit, file } => {
+            let result = sd.detail(&unit, file.as_deref()).map_err(|e| format!("{e:#}"));
+            Msg::Detail { name, result }
+        }
+        Job::WhoAmI => Msg::User(sd.whoami().map_err(|e| format!("{e:#}"))),
+        Job::Actions { name, unit, custom } => {
+            let result = sd.list_actions(&unit, &custom).map_err(|e| format!("{e:#}"));
+            Msg::Actions { name, result }
+        }
+        Job::Act { .. } | Job::ActSeq { .. } | Job::PreCheck(_) | Job::RunAction { .. } | Job::Create { .. } => unreachable!("обрабатываются отдельными потоками"),
+    }
+}
