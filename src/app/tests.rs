@@ -6,6 +6,8 @@ use std::sync::Mutex;
 const RUNNING: &str = "LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=4242\nActiveEnterTimestamp=Sat 2026-12-05 12:00:00 MSK\nNRestarts=0\nUnitFileState=enabled\n";
 const FAILED: &str = "LoadState=failed\nActiveState=failed\nSubState=failed\nMainPID=0\nActiveEnterTimestamp=\nNRestarts=3\nUnitFileState=enabled\n";
 const MISSING: &str = "LoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\nActiveEnterTimestamp=\nNRestarts=0\nUnitFileState=\n";
+const CRASHLOOP: &str = "LoadState=loaded\nActiveState=activating\nSubState=auto-restart\nMainPID=0\nActiveEnterTimestamp=\nNRestarts=4\nUnitFileState=enabled\n";
+const EXEC_FAIL: &str = "lobster-bot.service: Failed at step EXEC spawning /var/www/x/.venv/python3: No such file or directory\nlobster-bot.service: Main process exited, code=exited, status=203/EXEC\n";
 const DETAIL: &str = "WorkingDirectory=/srv/golosok\nExecStart={ path=/srv/golosok/venv/bin/gunicorn ; argv[]=/srv/golosok/venv/bin/gunicorn app:app ; ignore_errors=no }\nFragmentPath=/etc/systemd/system/gunicorn-golosok.service\nUser=www\n";
 /// Мастер 4242 с двумя воркерами (4243, 4244), у второго есть свой потомок.
 const PS: &str = "    1     0  1000 90000\n 4242     1 20000  7500\n 4243  4242 30000  7490\n 4244  4242 31000  7490\n 4300  4244  5000  100\n";
@@ -45,6 +47,11 @@ fn fake_systemd() -> (Arc<Systemd>, Calls) {
 /// `pending`: проверка миграций находит неприменённые миграции.
 /// `django`: у юнитов есть manage.py и python (иначе `test -f` отвечает «нет»).
 fn fake_systemd_with(pending: bool, django: bool) -> (Arc<Systemd>, Calls) {
+    fake_systemd_full(pending, django, "1796498200 +0300\nNOFILE\n".to_string())
+}
+
+/// `hist`: что отвечает сервер на чтение истории (первая строка: время и пояс).
+fn fake_systemd_full(pending: bool, django: bool, hist: String) -> (Arc<Systemd>, Calls) {
     let calls: Calls = Arc::new(Mutex::new(vec![]));
     let written: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
     let c = calls.clone();
@@ -70,7 +77,9 @@ fn fake_systemd_with(pending: bool, django: bool) -> (Arc<Systemd>, Calls) {
                 let blocks: Vec<&str> = units
                     .iter()
                     .map(|u| {
-                        if u == "celery-letychka-worker" {
+                        if u == "crashy" {
+                            CRASHLOOP
+                        } else if u == "celery-letychka-worker" {
                             FAILED
                         } else if u.starts_with("lobster-") && !w.contains(u) {
                             MISSING
@@ -81,6 +90,7 @@ fn fake_systemd_with(pending: bool, django: bool) -> (Arc<Systemd>, Calls) {
                     .collect();
                 ok(&blocks.join("\n"))
             }
+            ("journalctl", _) if args.iter().any(|a| a == "crashy") => ok(EXEC_FAIL),
             ("journalctl", _) => ok("line one\nline two \x1b[31mred\x1b[0m\n"),
             ("ps", _) => ok(PS),
             ("curl", _) => {
@@ -111,6 +121,7 @@ fn fake_systemd_with(pending: bool, django: bool) -> (Arc<Systemd>, Calls) {
                 }
             }
             ("id", _) => ok("deploy\n"),
+            ("sh", _) => ok(&hist),
             ("tee", _) => {
                 if let Some(f) = args.last().and_then(|p| p.rsplit('/').next()) {
                     written.lock().unwrap().push(f.trim_end_matches(".service").to_string());
@@ -988,9 +999,282 @@ fn print_health() {
     println!("===== CARD =====\n{}", screen_text(&a, 110, 24));
 }
 
+const CRASHY: &str = r#"
+[[service]]
+name = "golosok-bot"
+unit = "crashy"
+group = "golosok"
+kind = "bot"
+"#;
+
+#[test]
+fn crash_loop_is_labelled_crashing_with_the_reason_in_the_card() {
+    let (mut a, _, _) = app_with("crash", false, CRASHY, fake_systemd());
+    wait(&mut a, "статус", |a| a.states.get("golosok-bot").is_some_and(|r| r.snap.is_some()));
+    let t = screen_text(&a, 120, 24);
+    assert!(t.contains("CRASHING") && !t.contains("STARTING"), "{t}");
+    a.on_key(key(KeyCode::Enter));
+    wait(&mut a, "карточка", |a| a.detail.as_ref().is_some_and(|d| d.data.is_some()));
+    let t = screen_text(&a, 130, 28);
+    assert!(t.contains("Problem:") && t.contains("path in ExecStart"), "{t}");
+    assert!(t.contains("Failed at step EXEC"), "{t}");
+}
+
+#[test]
+fn new_service_with_missing_program_is_refused_before_writing() {
+    let (mut a, calls, _) = app_with("nopath", false, CFG, fake_systemd_with(false, false));
+    wait(&mut a, "whoami", |a| a.target_user.is_some());
+    fill_new(&mut a, "newbot", "venv/bin/python bot.py", "/srv/newbot");
+    assert_eq!(a.screen, Screen::Preview);
+    type_str(&mut a, "y");
+    wait(&mut a, "отказ", |a| a.note.as_ref().is_some_and(|n| n.text.contains("[FAIL]")));
+    let n = a.note.as_ref().unwrap().text.clone();
+    assert!(n.contains("not found"), "{n}");
+    assert!(!has_call(&calls, "tee"), "юнит не должен быть записан");
+    assert_eq!(a.cfg.services.len(), 3, "в список тоже не добавляем");
+}
+
+const OWN: &str = r#"
+[[service]]
+name = "golosok"
+unit = "gunicorn-golosok"
+group = "golosok"
+
+[[service]]
+name = "golosok-bot"
+unit = "lobster-golosok-bot"
+group = "golosok"
+kind = "bot"
+"#;
+
+#[test]
+fn removing_own_unit_can_also_delete_it_from_systemd() {
+    let (mut a, calls, path) = app_with("delown", false, OWN, fake_systemd());
+    type_str(&mut a, "2d");
+    assert_eq!(a.screen, Screen::Confirm);
+    let t = screen_text(&a, 110, 24);
+    assert!(t.contains("[U] remove from the list AND delete the unit") && t.contains("lobster-golosok-bot"), "{t}");
+    assert!(t.contains("[U] list and unit"), "{t}");
+    type_str(&mut a, "u");
+    assert_eq!(a.screen, Screen::Main);
+    wait(&mut a, "удаление", |a| a.cfg.services.len() == 1);
+    for needle in [
+        "systemctl disable --now lobster-golosok-bot",
+        "rm -f -- /etc/systemd/system/lobster-golosok-bot.service",
+        "systemctl daemon-reload",
+    ] {
+        assert!(has_call(&calls, needle), "нет `{needle}`: {:?}", calls.lock().unwrap());
+    }
+    assert!(a.note.as_ref().unwrap().text.contains("unit deleted"));
+    assert_eq!(Config::load(&path).unwrap().services.len(), 1);
+}
+
+#[test]
+fn removing_foreign_unit_never_offers_or_runs_deletion() {
+    let (mut a, calls, _) = app_with("delforeign", false, OWN, fake_systemd());
+    type_str(&mut a, "1d");
+    let t = screen_text(&a, 110, 24);
+    assert!(!t.contains("[U]") && t.contains("not created by Lobster"), "{t}");
+    type_str(&mut a, "u"); // клавиша не должна ничего делать
+    assert_eq!(a.screen, Screen::Confirm);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!has_call(&calls, "rm -f"));
+    assert_eq!(a.cfg.services.len(), 2);
+}
+
+#[test]
+fn list_only_removal_leaves_the_unit_alone() {
+    let (mut a, calls, _) = app_with("dellist", false, OWN, fake_systemd());
+    type_str(&mut a, "2d");
+    type_str(&mut a, "y");
+    assert_eq!(a.cfg.services.len(), 1);
+    assert!(!has_call(&calls, "rm -f") && !has_call(&calls, "disable"));
+}
+
 #[test]
 fn fit_pads_and_truncates() {
     assert_eq!(fit("ab", 4), "ab  ");
     assert_eq!(fit("abcdef", 4), "abc~");
     assert_eq!(fit("бот", 5), "бот  ");
+}
+
+// ---------------------------------------------------------------- история памяти
+
+const SRV_NOW: i64 = 1_796_498_200; // 2026-12-05 22:16:40 по Москве (UTC+3)
+
+/// Сутки поминутно: у golosok медленная утечка и пик 6 часов назад (16:16),
+/// у letychka-web ровная линия, у letychka-worker данных нет.
+fn hist_text() -> String {
+    let base = SRV_NOW - SRV_NOW % 60;
+    let mut t = format!("{SRV_NOW} +0300\n");
+    for i in 0..1440i64 {
+        let ts = base - (1439 - i) * 60;
+        let (mut rss, mut cpu) = (100_000 + i * 100, 2.0);
+        if ts == base - 360 * 60 {
+            rss += 500_000;
+            cpu = 95.0;
+        }
+        t.push_str(&format!("{ts} golosok {rss} {rss} {cpu:.1} {cpu:.1} 3\n"));
+        t.push_str(&format!("{ts} letychka-web 50000 50000 1.0 1.0 2\n"));
+    }
+    t
+}
+
+fn mem_app(tag: &str, hist: String) -> (App, Calls) {
+    let (a, calls, _) = app_with(tag, false, CFG, fake_systemd_full(false, true, hist));
+    (a, calls)
+}
+
+fn open_mem(a: &mut App) {
+    type_str(a, "m");
+    wait(a, "история", |a| a.mem.as_ref().is_some_and(|v| v.data.is_some() || v.error.is_some()));
+}
+
+#[test]
+fn memory_screen_shows_sparklines_peaks_and_leak() {
+    let (mut a, calls) = mem_app("mem1", hist_text());
+    open_mem(&mut a);
+    assert_eq!(a.screen, Screen::Memory);
+    assert!(has_call(&calls, "min.log"));
+    let t = screen_text(&a, 100, 24);
+    assert!(t.contains("LOBSTER/MEMORY"), "{t}");
+    assert!(t.contains("[3]24h"), "{t}");
+    assert!(t.contains("golosok") && t.contains("letychka-web"), "{t}");
+    // 6 часов назад: 100000 + 1079*100 + 500000 КиБ = 691 МиБ, время 16:16
+    assert!(t.contains("691M") && t.contains("16:16"), "{t}");
+    assert!(t.contains("691M"), "{t}");
+    assert!(t.contains("no data"), "у воркера данных нет\n{t}");
+    assert!(t.contains("+105M"), "тренд утечки\n{t}");
+    assert!(t.contains('\u{2588}'), "{t}");
+    // сейчас: последняя точка golosok = 100000 + 1439*100 = 243900 КиБ = 238 МиБ
+    assert!(t.contains("238M"), "{t}");
+}
+
+#[test]
+fn memory_screen_fits_the_smallest_terminal() {
+    let (mut a, _) = mem_app("mem2", hist_text());
+    open_mem(&mut a);
+    let t = screen_text(&a, 70, 22);
+    assert!(t.contains("LOBSTER/MEMORY") && t.contains("691M"), "{t}");
+    assert!(t.lines().all(|l| l.chars().count() <= 70));
+    assert!(t.lines().last().unwrap().contains("Esc"), "подсказка не влезла\n{t}");
+    a.on_key(key(KeyCode::Enter));
+    let t = screen_text(&a, 70, 22);
+    assert!(t.lines().last().unwrap().contains("Esc"), "подсказка не влезла\n{t}");
+    assert!(t.contains("LOBSTER/MEMORY/GOLOSOK") && t.contains("Peak:"), "{t}");
+    assert!(t.lines().count() <= 22);
+}
+
+#[test]
+fn detail_graph_finds_the_peak_by_cursor() {
+    let (mut a, _) = mem_app("mem3", hist_text());
+    open_mem(&mut a);
+    a.on_key(key(KeyCode::Enter));
+    assert_eq!(a.screen, Screen::MemDetail);
+    let t = screen_text(&a, 100, 28);
+    assert!(t.contains("Peak: 691M at 12-05 16:16"), "{t}");
+    assert!(t.contains("Average:") && t.contains("Trend: +105M"), "{t}");
+    // курсор по умолчанию на последнем столбце: там нет пика
+    assert!(!t.contains("max 691M"), "{t}");
+    type_str(&mut a, "p");
+    let t = screen_text(&a, 100, 28);
+    assert!(t.contains("max 691M at 12-05 16:16"), "{t}");
+    assert!(t.contains("processes 3"), "{t}");
+    // шаг курсора влево уводит с пика
+    a.on_key(key(KeyCode::Left));
+    a.on_key(key(KeyCode::Left));
+    let t = screen_text(&a, 100, 28);
+    assert!(!t.contains("max 691M"), "{t}");
+    // ось времени и подписи шкалы
+    assert!(t.contains("22:16") && t.contains("\u{2502}"), "{t}");
+    a.on_key(key(KeyCode::Esc));
+    assert_eq!(a.screen, Screen::Memory);
+    a.on_key(key(KeyCode::Esc));
+    assert_eq!(a.screen, Screen::Main);
+}
+
+#[test]
+fn cpu_view_shows_cpu_peak_and_average() {
+    let (mut a, _) = mem_app("mem4", hist_text());
+    open_mem(&mut a);
+    type_str(&mut a, "c");
+    let t = screen_text(&a, 100, 24);
+    assert!(t.contains("CPU") && t.contains("AVG"), "{t}");
+    assert!(t.contains("95%") && t.contains("16:16"), "{t}");
+    a.on_key(key(KeyCode::Down)); // letychka-web: ровно 1%
+    a.on_key(key(KeyCode::Enter));
+    let t = screen_text(&a, 100, 28);
+    assert!(t.contains("Peak: 1.0%"), "{t}");
+}
+
+#[test]
+fn window_switch_reads_the_other_file() {
+    let (mut a, calls) = mem_app("mem5", hist_text());
+    open_mem(&mut a);
+    type_str(&mut a, "1");
+    wait(&mut a, "окно 1h", |a| has_call(&calls, "fine.log") && a.mem.as_ref().is_some_and(|v| !v.loading));
+    let t = screen_text(&a, 100, 24);
+    assert!(t.contains("[1]1h"), "{t}");
+    type_str(&mut a, "4");
+    wait(&mut a, "окно 7d", |a| a.mem.as_ref().is_some_and(|v| !v.loading && v.data.is_some()));
+    let t = screen_text(&a, 100, 24);
+    // на длинных окнах у пика показывается и дата
+    assert!(t.contains("12-05 16:16"), "{t}");
+}
+
+#[test]
+fn no_history_offers_to_install_the_collector() {
+    let (mut a, calls) = mem_app("mem6", "1796498200 +0300\nNOFILE\n".to_string());
+    open_mem(&mut a);
+    let t = screen_text(&a, 110, 24);
+    assert!(t.contains("No history yet") && t.contains("Press I"), "{t}");
+    type_str(&mut a, "i");
+    assert_eq!(a.screen, Screen::New);
+    assert_eq!(a.form.value(0), "recorder");
+    assert!(a.form.value(1).ends_with(" record"), "{}", a.form.value(1));
+    assert_eq!(a.form.value(2), "/");
+    assert_eq!(a.form.value(3), "lobster");
+    // дальше обычный путь создания: предпросмотр, подтверждение, юнит появляется в списке
+    wait(&mut a, "whoami", |a| a.target_user.is_some());
+    let _ = calls;
+}
+
+#[test]
+fn collector_in_list_changes_the_hint_and_blocks_a_second_install() {
+    let cfg = format!("{CFG}\n[[service]]\nname = \"recorder\"\nunit = \"lobster-recorder\"\ngroup = \"lobster\"\nkind = \"other\"\n");
+    let (mut a, _, _) = app_with("mem7", false, &cfg, fake_systemd_full(false, true, "1796498200 +0300\nNOFILE\n".into()));
+    open_mem(&mut a);
+    let t = screen_text(&a, 120, 24);
+    assert!(t.contains("collector is in the list"), "{t}");
+    type_str(&mut a, "i");
+    assert_eq!(a.screen, Screen::Memory);
+}
+
+#[test]
+fn history_read_error_is_shown() {
+    let (mut a, _) = mem_app("mem8", "garbage without a number\n".to_string());
+    open_mem(&mut a);
+    let t = screen_text(&a, 110, 24);
+    assert!(t.contains("unexpected output of date"), "{t}");
+}
+
+#[test]
+fn history_screen_is_reachable_from_the_menu() {
+    let (a, _) = mem_app("mem9", hist_text());
+    let t = screen_text(&a, 120, 30);
+    assert!(t.contains("[-M]") && t.contains("History"), "{t}");
+}
+
+/// Просмотр: `cargo test print_memory -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn print_memory() {
+    let (mut a, _) = mem_app("printmem", hist_text());
+    open_mem(&mut a);
+    println!("===== MEMORY 100x24 =====\n{}", screen_text(&a, 100, 24));
+    println!("===== MEMORY 70x22 =====\n{}", screen_text(&a, 70, 22));
+    a.on_key(key(KeyCode::Enter));
+    type_str(&mut a, "p");
+    println!("===== DETAIL 100x28 =====\n{}", screen_text(&a, 100, 28));
+    println!("===== DETAIL 70x22 =====\n{}", screen_text(&a, 70, 22));
 }

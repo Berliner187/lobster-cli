@@ -245,6 +245,23 @@ fn text(o: &Output) -> String {
     }
 }
 
+/// Понятная подсказка по тексту ошибки из журнала. Берётся самая поздняя из найденных причин.
+pub fn diagnose(text: &str) -> Option<String> {
+    const RULES: [(&[&str], &str); 8] = [
+        (&["Failed at step EXEC", "203/EXEC"], "the program was not found or is not executable: check the path in ExecStart (for a venv it is .../bin/python)"),
+        (&["Failed at step CHDIR", "200/CHDIR"], "the working directory does not exist or the unit's user cannot enter it"),
+        (&["Failed at step USER", "217/USER"], "the user from the unit does not exist"),
+        (&["ModuleNotFoundError", "No module named"], "a Python module is missing: wrong venv, or the requirements are not installed"),
+        (&["Address already in use", "address already in use"], "the port is already taken by another process (an old screen session still running?)"),
+        (&["terminated by other getUpdates", "Conflict: terminated"], "another copy of this bot is running with the same token (an old screen session?)"),
+        (&["Permission denied"], "permission denied: can the unit's user read these files?"),
+        (&["No such file or directory"], "a file or directory from the command does not exist"),
+    ];
+    text.lines()
+        .rev()
+        .find_map(|l| RULES.iter().find(|(keys, _)| keys.iter().any(|k| l.contains(k))).map(|(_, h)| h.to_string()))
+}
+
 /// Предел времени на проверку миграций и на обычное действие, секунд.
 const MIGRATION_CHECK_SECS: u32 = 45;
 const ACTION_SECS: u32 = 900;
@@ -534,12 +551,41 @@ impl Systemd {
         Ok(name)
     }
 
+    /// Читает историю потребления с сервера одним вызовом: время и пояс сервера,
+    /// затем хвост нужного журнала. `services` нужен, чтобы оценить размер хвоста.
+    pub fn read_history(&self, window: crate::history::Window, services: usize) -> Result<crate::history::History> {
+        use crate::history as h;
+        let n = h::tail_lines(window.secs(), window.step(), services);
+        let script = r#"date "+%s %z"; f="$HOME/.local/state/lobster/$1"; if [ -f "$f" ]; then tail -n "$2" "$f"; else echo NOFILE; fi"#;
+        let args = vec!["-c".to_string(), script.to_string(), "sh".to_string(), window.file().to_string(), n.to_string()];
+        let out = self.runner.run("sh", &args)?;
+        if out.code != 0 {
+            bail!("reading history failed (exit {}): {}", out.code, out.stderr.trim());
+        }
+        let mut lines = out.stdout.lines();
+        let head = lines.next().unwrap_or("");
+        let mut it = head.split_whitespace();
+        let now: i64 = it.next().and_then(|t| t.parse().ok()).ok_or_else(|| anyhow!("unexpected output of date: {head:?}"))?;
+        let tz = crate::fmt::tz_offset(it.next().unwrap_or(""));
+        let rest: Vec<&str> = lines.collect();
+        let has_file = !(rest.len() == 1 && rest[0].trim() == "NOFILE");
+        let points = if has_file { h::parse_all(&rest.join("\n"), window.parser()) } else { vec![] };
+        Ok(h::History { now, tz, has_file, points })
+    }
+
     /// Создать юнит: записать файл, `daemon-reload`, `enable --now`, проверить статус.
     /// Существующий юнит с тем же именем не затирается.
     pub fn create_unit(&self, unit: &str, text: &str) -> CreateOutcome {
         let fail = |written: bool, e: anyhow::Error| CreateOutcome { written, result: Err(e) };
         match self.status(unit) {
-            Ok(st) if !st.not_found() => return fail(false, anyhow!("unit {unit} already exists")),
+            Ok(st) if !st.not_found() => {
+                return fail(
+                    false,
+                    anyhow!(
+                        "a systemd unit named {unit} already exists (maybe it was removed from the list earlier, which does not delete it). Add it back with A, or remove it for good: D, then U"
+                    ),
+                );
+            }
             Err(e) => return fail(false, e),
             Ok(_) => {}
         }
@@ -570,10 +616,81 @@ impl Systemd {
             if st.is_running() {
                 Ok(st)
             } else {
-                Err(anyhow!("unit created but not running: {}/{}. Check the logs", st.active, st.sub))
+                let why = self.failure_reason(unit);
+                Err(anyhow!(
+                    "unit created but not running: {}/{}.{}",
+                    st.active,
+                    st.sub,
+                    if why.is_empty() { " Check the logs".to_string() } else { format!(" {why}") }
+                ))
             }
         });
         CreateOutcome { written: true, result }
+    }
+
+    /// Полное удаление юнита, созданного лобстером: остановить, выключить автозапуск,
+    /// удалить файл. Чужие юниты (без префикса `lobster-`) не трогаем ни при каких условиях.
+    pub fn delete_unit(&self, unit: &str) -> Result<()> {
+        let Some(rest) = unit.strip_prefix(unitgen::UNIT_PREFIX) else {
+            bail!("refusing to delete {unit}: only units created by Lobster (lobster-*) can be deleted");
+        };
+        unitgen::validate_name(rest).map_err(|e| anyhow!("{e}"))?;
+        let path = format!("{UNIT_DIR}/{unit}.service");
+        let steps: [(&str, Vec<String>, bool); 4] = [
+            ("systemctl", vec!["disable".into(), "--now".into(), unit.into()], false),
+            ("rm", vec!["-f".into(), "--".into(), path.clone()], true),
+            ("systemctl", vec!["daemon-reload".into()], true),
+            ("systemctl", vec!["reset-failed".into(), unit.into()], false),
+        ];
+        for (prog, args, required) in steps {
+            let (p, a) = self.privileged(prog, args.clone());
+            let out = self.runner.run(&p, &a)?;
+            if out.code != 0 && required {
+                bail!("{}", failure(&format!("{prog} {}", args.join(" ")), &out.stderr));
+            }
+            // disable и reset-failed могут справедливо ответить «нет такого юнита»: не страшно
+        }
+        Ok(())
+    }
+
+    /// Почему юнит не поднялся: последние строки журнала и подсказка. Пустая строка, если нечего сказать.
+    fn failure_reason(&self, unit: &str) -> String {
+        let Ok(text) = self.logs(unit, 12, None) else { return String::new() };
+        let last = text
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| l.contains("Failed at step") || l.contains("Error") || l.contains("error") || l.contains("Traceback"))
+            .or_else(|| text.lines().rev().map(str::trim).find(|l| !l.is_empty()))
+            .unwrap_or("");
+        // `дек 05 21:51:27 host unit[1]: msg` -> msg
+        let msg = last.rsplit_once("]: ").map_or(last, |x| x.1).trim();
+        let mut out = String::new();
+        if !msg.is_empty() {
+            out.push_str(msg);
+        }
+        if let Some(h) = diagnose(&text) {
+            if !out.is_empty() {
+                out.push_str(". ");
+            }
+            out.push_str("Likely: ");
+            out.push_str(&h);
+        }
+        out
+    }
+
+    /// Перед созданием юнита: программа и рабочая папка должны существовать.
+    pub fn check_paths(&self, exe: &str, workdir: &str) -> Result<()> {
+        let has = |flag: &str, path: &str| {
+            self.runner.run("test", &[flag.to_string(), path.to_string()]).map(|o| o.code == 0).unwrap_or(false)
+        };
+        if !has("-d", workdir) {
+            bail!("working directory not found: {workdir}");
+        }
+        if !has("-x", exe) {
+            bail!("program not found or not executable: {exe} (for a venv it is .../bin/python)");
+        }
+        Ok(())
     }
 
     /// start/stop/restart. После start/restart проверяет, что юнит реально работает.
@@ -590,11 +707,13 @@ impl Systemd {
             }
             let st = self.status(unit)?;
             if !st.is_running() {
+                let why = self.failure_reason(unit);
                 bail!(
-                    "{unit} не работает после {}: {}/{}. Смотрите `lob logs`",
+                    "{unit} is not running after {}: {}/{}.{}",
                     action.verb(),
                     st.active,
-                    st.sub
+                    st.sub,
+                    if why.is_empty() { " See the logs".to_string() } else { format!(" {why}") }
                 );
             }
             return Ok(st);
@@ -692,6 +811,36 @@ mod tests {
     const MISSING: &str = "LoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\nActiveEnterTimestamp=\nNRestarts=0\nUnitFileState=\n";
 
     #[test]
+    fn history_is_read_in_one_call() {
+        let body = "1796498200 +0300\n1796498100 site 1000 2.0 2\ngarbage\n1796498190 site 1100 3.0 2\n";
+        let (sd, calls) = fake(false, vec![ok(body)]);
+        let h = sd.read_history(crate::history::Window::H1, 2).unwrap();
+        assert_eq!(h.now, 1_796_498_200);
+        assert_eq!(h.tz, 10_800);
+        assert!(h.has_file);
+        assert_eq!(h.points.len(), 2);
+        assert_eq!(h.points[1].rss_max, 1100);
+        let c = calls.lock().unwrap();
+        assert_eq!(c.len(), 1);
+        assert!(c[0].starts_with("sh -c "));
+        assert!(c[0].ends_with(" sh fine.log 1006") || c[0].contains(" sh fine.log "), "{}", c[0]);
+    }
+
+    #[test]
+    fn history_without_file_says_so() {
+        let (sd, calls) = fake(false, vec![ok("1796498200 -0530\nNOFILE\n")]);
+        let h = sd.read_history(crate::history::Window::D7, 3).unwrap();
+        assert!(!h.has_file);
+        assert!(h.points.is_empty());
+        assert_eq!(h.tz, -19_800);
+        assert!(calls.lock().unwrap()[0].contains(" sh min.log "));
+        let (sd, _) = fake(false, vec![Output { code: 1, stdout: String::new(), stderr: "boom".into() }]);
+        assert!(sd.read_history(crate::history::Window::H1, 1).is_err());
+        let (sd, _) = fake(false, vec![ok("not a number\n")]);
+        assert!(sd.read_history(crate::history::Window::H1, 1).is_err());
+    }
+
+    #[test]
     fn parse_running() {
         let s = Status::parse(RUNNING);
         assert!(s.is_running());
@@ -733,9 +882,9 @@ mod tests {
 
     #[test]
     fn restart_that_does_not_come_up_is_error() {
-        let (sd, _) = fake(false, vec![ok(""), ok(FAILED)]);
+        let (sd, _) = fake(false, vec![ok(""), ok(FAILED), ok("")]);
         let err = sd.act("botx", Action::Restart).unwrap_err().to_string();
-        assert!(err.contains("не работает"), "{err}");
+        assert!(err.contains("is not running after restart") && err.contains("See the logs"), "{err}");
     }
 
     #[test]
@@ -990,5 +1139,84 @@ mod tests {
         let c = calls.lock().unwrap();
         assert!(c[0].starts_with("sudo -n journalctl -u bot --since 300 seconds ago"), "{}", c[0]);
         assert!(c[1].starts_with("find /srv/bot.log -mmin -5"), "файл читаем без sudo: {}", c[1]);
+    }
+
+    const CRASHLOOP: &str = "LoadState=loaded\nActiveState=activating\nSubState=auto-restart\nMainPID=0\nActiveEnterTimestamp=\nNRestarts=4\nUnitFileState=enabled\n";
+    const EXEC_FAIL: &str = "дек 05 21:51:27 vm systemd[1779201]: lobster-bot.service: Failed at step EXEC spawning /var/www/x/.venv/python3: No such file or directory\nдек 05 21:51:27 vm systemd[1]: lobster-bot.service: Main process exited, code=exited, status=203/EXEC\n";
+
+    #[test]
+    fn diagnose_recognizes_common_causes() {
+        let d = |t: &str| diagnose(t).unwrap_or_default();
+        assert!(d("Failed at step EXEC spawning /x/python3: No such file or directory").contains("path in ExecStart"));
+        assert!(d("status=203/EXEC").contains("not found or is not executable"));
+        assert!(d("Failed at step CHDIR spawning").contains("working directory"));
+        assert!(d("Failed at step USER spawning").contains("user"));
+        assert!(d("ModuleNotFoundError: No module named 'telegram'").contains("module is missing"));
+        assert!(d("OSError: [Errno 98] Address already in use").contains("screen"));
+        assert!(d("telegram.error.Conflict: Conflict: terminated by other getUpdates request").contains("another copy"));
+        assert!(diagnose("all fine\nstarted").is_none());
+        // побеждает самая поздняя причина
+        assert!(d("Permission denied\nAddress already in use").contains("port"));
+    }
+
+    #[test]
+    fn failed_start_explains_why() {
+        let (sd, _) = fake(false, vec![ok(""), ok(CRASHLOOP), ok(EXEC_FAIL)]);
+        let e = sd.act("lobster-bot", Action::Start).unwrap_err().to_string();
+        assert!(e.contains("activating/auto-restart"), "{e}");
+        assert!(e.contains("Failed at step EXEC spawning /var/www/x/.venv/python3"), "{e}");
+        assert!(e.contains("Likely: the program was not found"), "{e}");
+        assert!(!e.contains("дек"), "префикс журнала должен быть срезан: {e}");
+    }
+
+    #[test]
+    fn created_but_crashing_unit_explains_why() {
+        let (sd, _) = fake(false, vec![ok(MISSING), ok(""), ok(""), ok(""), ok(CRASHLOOP), ok(EXEC_FAIL)]);
+        let out = sd.create_unit("lobster-bot", "x");
+        assert!(out.written);
+        let e = out.result.unwrap_err().to_string();
+        assert!(e.contains("Likely: the program was not found"), "{e}");
+    }
+
+    #[test]
+    fn check_paths_reports_the_missing_piece() {
+        let (sd, calls) = fake(false, vec![ok(""), ok("")]);
+        assert!(sd.check_paths("/srv/b/venv/bin/python", "/srv/b").is_ok());
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        let (sd, _) = fake(false, vec![ok(""), fail(1, "")]);
+        let e = sd.check_paths("/srv/b/.venv/python3", "/srv/b").unwrap_err().to_string();
+        assert!(e.contains("program not found") && e.contains("/srv/b/.venv/python3") && e.contains("bin/python"), "{e}");
+        let (sd, _) = fake(false, vec![fail(1, "")]);
+        assert!(sd.check_paths("/x", "/nope").unwrap_err().to_string().contains("working directory not found"));
+    }
+
+    #[test]
+    fn delete_unit_stops_disables_removes_and_reloads() {
+        let (sd, calls) = fake(true, vec![ok(""), ok(""), ok(""), ok("")]);
+        sd.delete_unit("lobster-bot").unwrap();
+        let c = calls.lock().unwrap();
+        assert_eq!(c[0], "sudo -n systemctl disable --now lobster-bot");
+        assert_eq!(c[1], "sudo -n rm -f -- /etc/systemd/system/lobster-bot.service");
+        assert_eq!(c[2], "sudo -n systemctl daemon-reload");
+        assert_eq!(c[3], "sudo -n systemctl reset-failed lobster-bot");
+    }
+
+    #[test]
+    fn delete_unit_refuses_foreign_units_and_weird_names() {
+        let (sd, calls) = fake(false, vec![]);
+        for bad in ["gunicorn", "nginx", "lobster-", "lobster-a b", "lobster-../x", "lobster-a;b"] {
+            assert!(sd.delete_unit(bad).is_err(), "{bad}");
+        }
+        assert!(calls.lock().unwrap().is_empty(), "ни одна команда не должна уйти");
+    }
+
+    #[test]
+    fn delete_unit_tolerates_unloaded_unit_but_not_failed_rm() {
+        let gone = Output { code: 1, stdout: String::new(), stderr: "Failed to disable unit: Unit file lobster-bot.service does not exist.".into() };
+        let (sd, _) = fake(false, vec![gone, ok(""), ok(""), ok("")]);
+        assert!(sd.delete_unit("lobster-bot").is_ok());
+        let denied = Output { code: 1, stdout: String::new(), stderr: "rm: cannot remove: Permission denied".into() };
+        let (sd, _) = fake(false, vec![ok(""), denied]);
+        assert!(sd.delete_unit("lobster-bot").unwrap_err().to_string().contains("sudo"));
     }
 }

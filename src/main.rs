@@ -4,7 +4,9 @@ mod django;
 mod fmt;
 mod form;
 mod health;
+mod history;
 mod logo;
+mod recorder;
 mod runner;
 mod systemd;
 mod theme;
@@ -62,6 +64,12 @@ enum Cmd {
     Stop { target: String },
     /// Перезапустить сервис, группу или `all`
     Restart { target: String },
+    /// Собирать историю памяти и CPU (запускается как сервис на сервере)
+    Record {
+        /// Интервал замеров в секундах
+        #[arg(long, default_value_t = 10)]
+        interval: u64,
+    },
     /// Логи сервиса
     Logs {
         name: String,
@@ -93,6 +101,10 @@ fn run() -> Result<i32> {
         return init(&path, force);
     }
 
+    if let Cmd::Record { interval } = command {
+        return recorder::run(&path, interval).map(|_| 0);
+    }
+
     let mut cfg = if matches!(command, Cmd::Tui) {
         // в интерфейсе можно начать с пустого списка и добавить сервисы прямо там
         Config::load_or_default(&path)?
@@ -112,7 +124,7 @@ fn run() -> Result<i32> {
     let sd = Systemd::new(runner, cfg.sudo);
 
     match command {
-        Cmd::Init { .. } => unreachable!(),
+        Cmd::Init { .. } | Cmd::Record { .. } => unreachable!(),
         Cmd::Tui => {
             if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
                 bail!("интерфейсу нужен терминал. Для скриптов используйте `lob status`, `lob restart <имя>`");

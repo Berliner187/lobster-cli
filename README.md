@@ -43,6 +43,10 @@ Lobster is the panel on top. Close it, and your services keep running.
   shows `NO REPLY` when it stops answering: an HTTP request, a unix socket, a TCP port, or, for bots,
   fresh lines in the log.
 - **Live metrics per service.** Uptime, resident memory, number of workers, main PID, auto-restart count.
+- **Memory and CPU history.** A small collector service records every service once a minute (and every
+  10 seconds for the last two hours) and keeps 14 days. Press `M` for a graph per service with peak values
+  and the time they happened, then open one to move a cursor along the timeline and read the exact minute.
+  Useful for finding leaks and spikes.
 - **Start, stop, restart** one service, a whole group, or `all`. Stop and group actions ask for confirmation.
   `W` restarts the whole group in a sensible order (workers first, web last; the reverse on stop).
 - **Django aware.** For a service whose unit points at a Django project, the `X` menu offers
@@ -98,6 +102,7 @@ Edit the config (or add services from the UI with `A` and `N`):
 ```toml
 sudo = true               # prefix systemctl/journalctl with `sudo -n` (when not root)
 # host = "me@203.0.113.10"  # manage a remote server over SSH
+# host = "me@203.0.113.10:2222"  # same, with a non-standard SSH port (an alias from ~/.ssh/config works too)
 refresh_secs = 3
 
 [[service]]
@@ -166,14 +171,51 @@ lob --host me@server status      # one-off remote run
 | L | logs |
 | X | actions menu: static files, checks, your own commands |
 | W | restart the whole group of the selected service |
+| M | memory and CPU history |
 | N | create a new systemd service |
 | A | add an existing unit to the list |
 | E | edit name, group, kind, log file, health check |
-| D | remove from the list (the unit itself is not touched) |
+| D | remove from the list; for units created by Lobster, `U` also deletes the unit |
 | U | refresh now |
 | Q | quit |
 
 In the log view: Up/Down scroll, Left/Right move sideways, `G` / `E` jump to the top / end, `F` toggles follow, `0` resets the sideways offset.
+
+### History
+
+Press `M` on the main screen.
+
+| Key | Action |
+|---|---|
+| Up / Down | select a service (also in the graph view) |
+| 1 2 3 4 5 | window: 1 hour, 6 hours, 24 hours, 7 days, 14 days |
+| C | switch between memory and CPU |
+| Enter | open the graph of the selected service |
+| Left / Right, PgUp / PgDn, Home / End | move the cursor along the timeline |
+| P | jump to the peak |
+| I | install the collector |
+| U | reload |
+
+Each row shows a sparkline, the current value, the peak and when it happened, and for memory the
+growth over the window. A strong growth on a long window is shown in red: that is what a leak looks like.
+In the graph view the cursor line shows the average, the maximum and the number of processes for that
+moment. Bars show the maximum of each time slot, so a short spike is never averaged away.
+
+**The collector** is `lob record`, a plain loop that reads `/proc` every 10 seconds and appends to
+`~/.local/state/lobster/` of the user it runs as. Install it from inside Lobster: press `I` in the history
+screen (or `N` and fill in `lob record` by hand). Lobster opens the new-service form with everything
+filled in; confirm it and the collector becomes a normal service called `recorder`, in the group `lobster`,
+that you can stop, restart and read logs of like any other. Creating it needs the same sudoers rules as
+any new service (see Permissions).
+
+It runs on the server and reads the server's own config, so it needs a `lob` binary and a config with the same
+services there. When you manage the server over SSH from a Mac, copy the binary to `/usr/local/bin/lob` on
+the server and create the config once with `lob init`. Run it as the same user that you SSH in as, so that
+Lobster and the collector look at the same directory.
+
+What is stored: per service the resident memory and CPU of its whole process tree, only while it runs.
+CPU is shown in percent of one core, so a service with several busy workers can show more than 100%.
+Old data is removed automatically (2 hours of 10-second points, 14 days of one-minute averages and peaks).
 
 ## Permissions
 
@@ -201,6 +243,13 @@ deploy ALL=(root) NOPASSWD: /usr/bin/tee /etc/systemd/system/lobster-*.service, 
     /usr/bin/systemctl daemon-reload, /usr/bin/systemctl enable --now lobster-*
 ```
 
+Deleting such a unit from the UI (`U`) also needs:
+
+```sudoers
+deploy ALL=(root) NOPASSWD: /usr/bin/systemctl disable --now lobster-*, \
+    /usr/bin/rm -f -- /etc/systemd/system/lobster-*.service, /usr/bin/systemctl reset-failed lobster-*
+```
+
 Be aware that sudoers wildcards are loose, and that being able to create a unit that runs as any
 user is effectively root access. Grant these only to an account you would trust with root, or skip
 them and create units by hand; Lobster will still manage them.
@@ -221,8 +270,9 @@ them and create units by hand; Lobster will still manage them.
 ## Limitations
 
 - Linux with systemd on the server. The client also runs on macOS.
-- Removing a service from the list does not delete or disable its unit.
+- Removing a service from the list does not touch its unit, except `U` on a unit that Lobster created (`lobster-*`).
 - Application-level health checks are out of scope.
+- History has no data for the time when the collector was not running or the service was stopped; such gaps stay empty in the graph.
 
 ## Development
 

@@ -80,6 +80,24 @@ pub struct SshRunner {
     pub host: String,
 }
 
+/// `user@host`, `user@host:2222`, `host:2222`, `user@[::1]:2222` -> (хост для ssh, порт).
+/// Двоеточия без скобок считаем частью IPv6-адреса, а не портом.
+pub fn split_host(spec: &str) -> (String, Option<u16>) {
+    let spec = spec.trim();
+    if let Some(end) = spec.rfind("]:")
+        && let Ok(p) = spec[end + 2..].parse::<u16>()
+    {
+        return (spec[..=end].trim_matches(['[', ']']).replace(['[', ']'], ""), Some(p));
+    }
+    if let Some((h, p)) = spec.rsplit_once(':')
+        && !h.contains(':')
+        && let Ok(p) = p.parse::<u16>()
+    {
+        return (h.to_string(), Some(p));
+    }
+    (spec.trim_matches(['[', ']']).to_string(), None)
+}
+
 impl SshRunner {
     fn remote_command(prog: &str, args: &[String]) -> String {
         let mut parts = vec![shell_quote(prog)];
@@ -97,7 +115,13 @@ impl SshRunner {
             c.args(["-o", "ControlMaster=auto", "-o", "ControlPersist=60"]);
             c.arg("-o").arg(format!("ControlPath={}", sock.display()));
         }
-        c.arg(&self.host);
+        // текст сжимается: история памяти и длинные логи идут по сети в разы меньше
+        c.args(["-o", "Compression=yes"]);
+        let (host, port) = split_host(&self.host);
+        if let Some(p) = port {
+            c.arg("-p").arg(p.to_string());
+        }
+        c.arg(host);
         c
     }
 }
@@ -206,5 +230,29 @@ mod tests {
         if std::env::var_os("HOME").is_some() {
             assert!(args.iter().any(|a| a.starts_with("ControlPath=") && a.contains("lobster-%C")), "{args:?}");
         }
+    }
+
+    #[test]
+    fn host_with_port_becomes_dash_p() {
+        let args = |h: &str| -> Vec<String> {
+            SshRunner { host: h.into() }.base_command().get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        let a = args("pumba@203.0.113.7:2222");
+        let i = a.iter().position(|x| x == "-p").expect("-p");
+        assert_eq!(a[i + 1], "2222");
+        assert_eq!(a.last().unwrap(), "pumba@203.0.113.7");
+        assert!(!args("u@h").contains(&"-p".to_string()));
+        assert!(args("u@h").contains(&"Compression=yes".to_string()));
+    }
+
+    #[test]
+    fn split_host_forms() {
+        assert_eq!(split_host("u@h"), ("u@h".into(), None));
+        assert_eq!(split_host("u@h:2222"), ("u@h".into(), Some(2222)));
+        assert_eq!(split_host("h:22"), ("h".into(), Some(22)));
+        assert_eq!(split_host("u@[::1]:2200"), ("u@::1".into(), Some(2200)));
+        assert_eq!(split_host("::1"), ("::1".into(), None));
+        assert_eq!(split_host("u@h:notaport"), ("u@h:notaport".into(), None));
+        assert_eq!(split_host("alias-from-ssh-config"), ("alias-from-ssh-config".into(), None));
     }
 }

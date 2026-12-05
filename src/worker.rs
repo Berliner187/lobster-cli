@@ -20,11 +20,15 @@ pub enum Job {
     RunAction { item: ActionItem },
     /// Проверки живости: (имя, юнит, проверка, файл лога). Идут параллельно.
     Health(Vec<(String, String, Check, Option<String>)>),
+    /// Полное удаление юнита, созданного лобстером.
+    Delete { name: String, unit: String },
     Logs { name: String, unit: String, lines: usize, file: Option<String> },
     Detail { name: String, unit: String, file: Option<String> },
     WhoAmI,
+    /// История памяти и CPU с сервера: окно и число сервисов (для размера хвоста).
+    History { window: crate::history::Window, services: usize },
     /// Создать юнит и добавить сервис в список, если файл записан.
-    Create { svc: Service, unit: String, text: String },
+    Create { svc: Service, unit: String, text: String, exe: String, workdir: String },
 }
 
 pub enum Msg {
@@ -37,7 +41,9 @@ pub enum Msg {
     Actions { name: String, result: Result<Vec<ActionItem>, String> },
     ActionDone { title: String, result: RunResult },
     Health(Vec<(String, Health)>),
+    Deleted { name: String, result: Result<(), String> },
     User(Result<String, String>),
+    History { window: crate::history::Window, result: Result<crate::history::History, String> },
     Created { svc: Service, written: bool, result: Result<Status, String> },
 }
 
@@ -79,6 +85,13 @@ impl Worker {
                             let _ = tx.send(Msg::ActionDone { title, result });
                         });
                     }
+                    Job::Delete { name, unit } => {
+                        let (sd, tx) = (Arc::clone(&sd), msg_tx.clone());
+                        thread::spawn(move || {
+                            let result = sd.delete_unit(&unit).map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(Msg::Deleted { name, result });
+                        });
+                    }
                     Job::Health(items) => {
                         let (sd, tx) = (Arc::clone(&sd), msg_tx.clone());
                         thread::spawn(move || {
@@ -112,9 +125,13 @@ impl Worker {
                             let _ = tx.send(Msg::PreCheck(bad));
                         });
                     }
-                    Job::Create { svc, unit, text } => {
+                    Job::Create { svc, unit, text, exe, workdir } => {
                         let (sd, tx) = (Arc::clone(&sd), msg_tx.clone());
                         thread::spawn(move || {
+                            if let Err(e) = sd.check_paths(&exe, &workdir) {
+                                let _ = tx.send(Msg::Created { svc, written: false, result: Err(format!("{e:#}")) });
+                                return;
+                            }
                             let out = sd.create_unit(&unit, &text);
                             let result = out.result.map_err(|e| format!("{e:#}"));
                             let _ = tx.send(Msg::Created { svc, written: out.written, result });
@@ -150,11 +167,15 @@ fn run(sd: &Systemd, job: Job) -> Msg {
             let result = sd.detail(&unit, file.as_deref()).map_err(|e| format!("{e:#}"));
             Msg::Detail { name, result }
         }
+        Job::History { window, services } => {
+            let result = sd.read_history(window, services).map_err(|e| format!("{e:#}"));
+            Msg::History { window, result }
+        }
         Job::WhoAmI => Msg::User(sd.whoami().map_err(|e| format!("{e:#}"))),
         Job::Actions { name, unit, custom } => {
             let result = sd.list_actions(&unit, &custom).map_err(|e| format!("{e:#}"));
             Msg::Actions { name, result }
         }
-        Job::Act { .. } | Job::ActSeq { .. } | Job::PreCheck(_) | Job::Health(_) | Job::RunAction { .. } | Job::Create { .. } => unreachable!("обрабатываются отдельными потоками"),
+        Job::Act { .. } | Job::ActSeq { .. } | Job::PreCheck(_) | Job::Health(_) | Job::Delete { .. } | Job::RunAction { .. } | Job::Create { .. } => unreachable!("обрабатываются отдельными потоками"),
     }
 }

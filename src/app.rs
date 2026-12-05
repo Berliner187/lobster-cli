@@ -24,6 +24,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod memory;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LOG_REFRESH_SECS: f32 = 2.0;
 const LOG_LINES: usize = 300;
@@ -45,6 +47,8 @@ pub enum Screen {
     Actions,
     Output,
     Warn,
+    Memory,
+    MemDetail,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,6 +164,8 @@ struct NewPlan {
     unit: String,
     path: String,
     text: String,
+    exe: String,
+    workdir: String,
 }
 
 fn ing(a: Action) -> &'static str {
@@ -311,6 +317,7 @@ pub struct App {
     /// Рестарт, который ждёт результата проверки миграций.
     checking: Option<(Action, Vec<String>)>,
     health_inflight: bool,
+    mem: Option<memory::MemView>,
 }
 
 impl App {
@@ -351,6 +358,7 @@ impl App {
             warn: None,
             checking: None,
             health_inflight: false,
+            mem: None,
         };
         let _ = app.worker.tx.send(Job::WhoAmI);
         app.refresh();
@@ -394,6 +402,11 @@ impl App {
                 let due = self.logs.as_ref().is_some_and(|l| l.follow && !l.loading && self.now >= l.next_fetch);
                 if due {
                     self.fetch_logs();
+                }
+            }
+            Screen::Memory | Screen::MemDetail => {
+                if self.history_due() {
+                    self.fetch_history();
                 }
             }
             Screen::Add | Screen::Edit | Screen::New | Screen::Preview => {}
@@ -522,9 +535,11 @@ impl App {
                         self.target_user = Some(u);
                     }
                 }
+                Msg::History { window, result } => self.on_history(window, result),
                 Msg::Created { svc, written, result } => self.on_created(svc, written, result),
                 Msg::PreCheck(bad) => self.on_precheck(bad),
                 Msg::Health(list) => self.on_health(list),
+                Msg::Deleted { name, result } => self.on_deleted(name, result),
                 Msg::Actions { name, result } => {
                     if let Some(v) = self.actions.as_mut().filter(|v| v.name == name) {
                         match result {
@@ -555,6 +570,8 @@ impl App {
             Screen::Actions => self.key_actions(k),
             Screen::Output => self.key_output(k),
             Screen::Warn => self.key_warn(k),
+            Screen::Memory => self.key_memory(k),
+            Screen::MemDetail => self.key_memdetail(k),
             Screen::Logs => self.key_logs(k),
             Screen::Add => self.key_add(k),
             Screen::Edit => self.key_edit(k),
@@ -653,6 +670,7 @@ impl App {
                         self.act_names(Action::Restart, names, Screen::Main);
                     }
                 }
+                'M' => self.open_memory(),
                 'N' => self.start_new(),
                 'D' => {
                     if let Some(i) = self.pick() {
@@ -905,12 +923,44 @@ impl App {
                     None => {}
                 }
             }
+            KeyCode::Char('u') | KeyCode::Char('U') => {
+                let Some(Confirm::Remove(name)) = &self.confirm else { return };
+                let name = name.clone();
+                let Some(unit) = self.deletable_unit(&name) else { return };
+                self.confirm = None;
+                self.go(Screen::Main);
+                self.states.entry(name.clone()).or_default().busy = Some("DELETING");
+                if self.worker.tx.send(Job::Delete { name: name.clone(), unit }).is_err() {
+                    self.states.entry(name).or_default().busy = None;
+                    return self.say(Tone::Err, "Background worker is gone.");
+                }
+                self.say(Tone::Info, format!("Deleting {name}: stop, disable, remove the unit file..."));
+            }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Enter => {
                 self.confirm = None;
                 let back = self.confirm_back;
                 self.go(back);
             }
             _ => {}
+        }
+    }
+
+    /// Юнит можно удалить с диска, только если его создал лобстер (префикс `lobster-`).
+    fn deletable_unit(&self, name: &str) -> Option<String> {
+        let svc = self.cfg.services.iter().find(|s| s.name == name)?;
+        svc.unit_name().starts_with(unitgen::UNIT_PREFIX).then(|| svc.unit_name().to_string())
+    }
+
+    fn on_deleted(&mut self, name: String, result: Result<(), String>) {
+        if let Some(rs) = self.states.get_mut(&name) {
+            rs.busy = None;
+        }
+        match result {
+            Ok(()) => {
+                self.remove_service(&name);
+                self.say(Tone::Ok, format!("[ OK ] {name}: stopped, unit deleted, removed from the list"));
+            }
+            Err(e) => self.say(Tone::Err, format!("[FAIL] {name}: {e}")),
         }
     }
 
@@ -1319,7 +1369,8 @@ impl App {
             actions: vec![],
             check: None,
         };
-        self.plan = Some(NewPlan { path: spec.unit_path(), svc, unit, text });
+        let exe = unitgen::split_command(&spec.command, &spec.workdir).ok().and_then(|v| v.into_iter().next()).unwrap_or_default();
+        self.plan = Some(NewPlan { path: spec.unit_path(), svc, unit, text, exe, workdir: spec.workdir.clone() });
         self.go(Screen::Preview);
     }
 
@@ -1332,7 +1383,7 @@ impl App {
                 let Some(p) = self.plan.take() else { return self.go(Screen::Main) };
                 self.creating = true;
                 self.say(Tone::Info, format!("Creating {}...", p.unit));
-                let _ = self.worker.tx.send(Job::Create { svc: p.svc, unit: p.unit, text: p.text });
+                let _ = self.worker.tx.send(Job::Create { svc: p.svc, unit: p.unit, text: p.text, exe: p.exe, workdir: p.workdir });
                 self.go(Screen::Main);
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Backspace => {
@@ -1395,6 +1446,8 @@ impl App {
             Screen::Actions => self.draw_actions(f, body),
             Screen::Output => self.draw_output(f, body),
             Screen::Warn => self.draw_warn(f, body),
+            Screen::Memory => self.draw_memory(f, body),
+            Screen::MemDetail => self.draw_memdetail(f, body),
             Screen::Logs => self.draw_logs(f, body),
             Screen::Add => self.draw_add(f, body),
             Screen::Edit => self.draw_edit(f, body),
@@ -1469,6 +1522,8 @@ impl App {
         match st.active.as_str() {
             "failed" => ("FAILED".into(), self.th.err()),
             "inactive" => ("STOPPED".into(), self.th.a3()),
+            // упал и systemd перезапускает его по кругу: это не «запускается»
+            "activating" if st.sub == "auto-restart" => ("CRASHING".into(), self.th.err()),
             "activating" => ("STARTING".into(), self.th.a2()),
             "deactivating" => ("STOPPING".into(), self.th.a2()),
             other => (other.to_uppercase(), self.th.a2()),
@@ -1492,6 +1547,7 @@ impl App {
             ("L".into(), "Logs".into()),
             ("X".into(), "Actions (static, checks)".into()),
             ("W".into(), "Restart Whole Group".into()),
+            ("M".into(), "Memory / CPU History".into()),
             ("G".into(), format!("Scope: {scope} (toggle)")),
             ("N".into(), "New Service (create unit)".into()),
             ("A".into(), "Add Existing Unit".into()),
@@ -1762,6 +1818,10 @@ impl App {
                 lines.push(self.kv("Workdir:", if x.workdir.is_empty() { dash() } else { x.workdir.clone() }, self.th.a2()));
                 lines.push(self.kv("Command:", if x.exec.is_empty() { dash() } else { x.exec.clone() }, self.th.a2()));
                 lines.push(self.kv("Unit file:", if x.fragment.is_empty() { dash() } else { x.fragment.clone() }, self.th.a3()));
+                let broken = st.is_some_and(|s| !s.is_running() && (s.active == "failed" || s.sub == "auto-restart"));
+                if let Some(h) = broken.then(|| crate::systemd::diagnose(&x.log_tail.join("\n"))).flatten() {
+                    lines.push(self.kv("Problem:", format!("likely: {h}"), self.th.err()));
+                }
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(" Last log lines:", self.th.a1())));
                 let room = (area.height as usize).saturating_sub(lines.len() + 4);
@@ -2039,12 +2099,31 @@ impl App {
                     Span::styled(" from the list?", self.th.a1()),
                 ]));
                 lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(" The systemd unit itself is not touched.", self.th.a3())));
+                match self.deletable_unit(name) {
+                    Some(unit) => {
+                        lines.push(Line::from(Span::styled(
+                            format!(" [Y] remove from the list only; the unit {unit} stays in systemd and keeps running"),
+                            self.th.a3(),
+                        )));
+                        lines.push(Line::from(Span::styled(
+                            " [U] remove from the list AND delete the unit: stop it, disable autostart, delete the file",
+                            self.th.a2(),
+                        )));
+                    }
+                    None => {
+                        lines.push(Line::from(Span::styled(" The systemd unit itself is not touched (it was not created by Lobster).", self.th.a3())));
+                    }
+                }
             }
             None => {}
         }
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(" [Y] yes      [N] no", self.th.a2())));
+        let keys = if matches!(&self.confirm, Some(Confirm::Remove(n)) if self.deletable_unit(n).is_some()) {
+            " [Y] list only      [U] list and unit      [N] cancel"
+        } else {
+            " [Y] yes      [N] no"
+        };
+        lines.push(Line::from(Span::styled(keys, self.th.a2())));
         f.render_widget(Paragraph::new(lines), area);
     }
 
@@ -2064,10 +2143,12 @@ impl App {
                 Screen::Logs => " Up/Down: scroll   Left/Right: sideways   G/E: top/end   F: follow   R: reload   Esc: back",
                 Screen::Add | Screen::Edit | Screen::New => " Enter: next / save   Esc: cancel",
                 Screen::Preview => " Y: create   N / Esc: back to the form",
-                Screen::Confirm => " Y: confirm   N / Esc: cancel",
+                Screen::Confirm => " Y: confirm   U: also delete the unit (where offered)   N / Esc: cancel",
                 Screen::Actions => " Up/Down or number: select   Enter: run   Esc: back",
                 Screen::Output => " Up/Down PgUp/PgDn: scroll   G/E: top/end   Esc: back",
                 Screen::Warn => " Y: restart anyway   N / Esc: cancel",
+                Screen::Memory => " Up/Down  Enter: graph  1-5: window  C: mem/CPU  I: collector  Esc",
+                Screen::MemDetail => " Left/Right: cursor  P: peak  Up/Down: service  1-5: window  C  Esc",
             };
             Line::from(Span::styled(hint, self.th.a3()))
         };
